@@ -552,10 +552,34 @@ def _layout(extent, title: str, subtitle: str, caption: str, map_width: float,
             "centre": (left + ax_w / 2) / fig_w}
 
 
+#: dry cells of a score map: a pale sand under grey hatching. Not the plain grey
+#: of the product maps — on a score map grey is the colour of a negative score.
+DRY_SCORE_FACE = "#F3EFE6"
+DRY_SCORE_HATCH = "#7A7A7A"
+
+
+def _hatch_dry_cells(ax, field, dry_cells: np.ndarray, shapefile=None):
+    """Cover the dry cells, cell by cell, with the hatched sand, and say so in a legend."""
+    import cartopy.crs as ccrs
+    from matplotlib.patches import Patch, PathPatch
+
+    path = cells_path(field["longitude"].values, field["latitude"].values, dry_cells)
+    if path is None:
+        return
+    patch = PathPatch(path, transform=ccrs.PlateCarree()._as_mpl_transform(ax),
+                      facecolor=DRY_SCORE_FACE, edgecolor=DRY_SCORE_HATCH, hatch="////",
+                      linewidth=0.0, zorder=1.8)
+    ax.add_patch(patch)
+    clip_to_shapefile(patch, ax, shapefile)
+    ax.legend(handles=[Patch(facecolor=DRY_SCORE_FACE, edgecolor=DRY_SCORE_HATCH, hatch="////",
+                             label="dry mask")],
+              loc="lower left", fontsize=8, framealpha=0.9)
+
+
 @offscreen_when_saved
 def map_score(field, *, metric: str, variable: str = "precip", shapefile=None, logo=None,
               extent=DEFAULT_EXTENT, title="", subtitle="", caption=None, output_path=None,
-              map_width: float = 5.4, shading: str = "gouraud", style=None):
+              map_width: float = 5.4, shading: str = "gouraud", style=None, dry=None):
     """
     One metric, one period, one map in the CAPC-AC house style.
 
@@ -567,10 +591,29 @@ def map_score(field, *, metric: str, variable: str = "precip", shapefile=None, l
     The figure is sized from the domain so the map fills its axes: a fixed
     figure size leaves a wide empty band on either side of a domain that is
     taller than it is wide, as the CEEAC is.
+
+    ``dry`` (boolean, True = dry) hatches the cells where the period brings
+    almost no rain — the dry mask of the forecast maps, read on the observed
+    normal (:mod:`eccas_s2s.operations.dry_season`). Their score is not drawn:
+    a tercile score is decided by rounding where the hindcast years tie near
+    zero, and it showed the most flattering colours of the map (RPSS above 0,5
+    over northern Chad in NDJ). They are hatched rather than greyed, because
+    grey already means a negative score on these maps. The smoothing and an
+    adaptive colour scale read the other cells only.
     """
     import cartopy.crs as ccrs
 
     style = style_of(metric, variable) if style is None else style
+    dry_cells = None
+    if dry is not None:
+        if hasattr(dry, "transpose"):
+            dry = dry.transpose(*field.dims)
+        # every dry cell is hatched, also those of the edge whose centre falls
+        # outside the CEEAC mask: the smoothing fills them from the nearest
+        # scored cell, which would otherwise paint a wet-zone colour in slivers
+        # along the border of the dry zone. The clip keeps the edge exact.
+        dry_cells = np.asarray(dry.values if hasattr(dry, "values") else dry, dtype=bool)
+        field = field.where(~dry_cells) if dry_cells.any() else field
     cmap, norm, extend = _discrete(style, field)
 
     caption_text = style.get("caption", "") if caption is None else caption
@@ -587,6 +630,8 @@ def map_score(field, *, metric: str, variable: str = "precip", shapefile=None, l
                          norm=norm, shading=shading, transform=ccrs.PlateCarree())
     if shading == "gouraud":
         clip_to_shapefile(mesh, ax, shapefile)
+    if dry_cells is not None and dry_cells.any():
+        _hatch_dry_cells(ax, field, dry_cells, shapefile)
 
     centre = (left + ax_w / 2) / fig_w
     if title_text:

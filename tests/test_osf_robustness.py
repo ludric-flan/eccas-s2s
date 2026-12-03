@@ -223,3 +223,62 @@ def test_maps_written_to_file_are_drawn_offscreen():
         assert matplotlib.is_interactive()       # rétabli après le tracé
     finally:
         plt.ioff()
+
+
+# ------------------------------------------------- masque sec sur les cartes de scores
+def test_score_map_hatches_the_dry_cells_and_ignores_their_score():
+    """Incident of 30/11/2026: RPSS > 0.5 drawn over northern Chad in its dry season."""
+    import matplotlib.pyplot as plt
+
+    from eccas_s2s.viz.ceeac_maps import DRY_SCORE_FACE, map_score
+
+    lat, lon = np.arange(-4.5, 5.0, 1.0), np.arange(10.5, 20.0, 1.0)
+    field = xr.DataArray(np.full((lat.size, lon.size), 0.1), dims=("latitude", "longitude"),
+                         coords={"latitude": lat, "longitude": lon})
+    dry = xr.zeros_like(field, dtype=bool)
+    dry[-3:, :] = True                          # the north is dry...
+    field[-3:, :] = 0.9                         # ...and carries a flattering score
+    fig = map_score(field, metric="rpss", extent=(10, 20, -5, 5), shading="nearest", dry=dry)
+    ax = fig.axes[0]
+    mesh = next(c for c in ax.collections if hasattr(c, "get_array") and c.get_array() is not None)
+    drawn = np.ma.masked_invalid(np.asarray(mesh.get_array(), dtype=float))
+    assert drawn.max() == pytest.approx(0.1)    # the 0.9 of the dry cells is not drawn
+    hatched = [p for p in ax.patches if p.get_hatch() == "////"]
+    assert hatched and hatched[0].get_facecolor()[:3] == pytest.approx(
+        tuple(int(DRY_SCORE_FACE[i:i + 2], 16) / 255 for i in (1, 3, 5)))
+    assert [t.get_text() for t in ax.get_legend().get_texts()] == ["dry mask"]
+    plt.close(fig)
+
+    plain = map_score(field, metric="rpss", extent=(10, 20, -5, 5), shading="nearest")
+    assert not [p for p in plain.axes[0].patches if p.get_hatch()] and plain.axes[0].get_legend() is None
+    plt.close(plain)
+
+
+def test_temperature_has_no_dry_mask():
+    from eccas_s2s.operations.dry_season import DryMasks, resolution_of
+
+    grid = xr.DataArray(np.zeros((3, 3)), dims=("latitude", "longitude"),
+                        coords={"latitude": [0.0, 1.0, 2.0], "longitude": [10.0, 11.0, 12.0]})
+    assert resolution_of(grid) == "1p0"
+    assert resolution_of(grid.assign_coords(latitude=[0.125, 0.375, 0.625])) == "0p25"
+    assert DryMasks(cfg=None).of(grid, "t2m", "season", "season_m0") is None
+
+
+MME_202611 = Path("/home/ludric/Downloads/SVM/Previsions_S2S/OUTPUTS_OSF/mme/202611")
+
+
+@pytest.mark.skipif(not (CYCLE_202611.exists() and MME_202611.exists()),
+                    reason="produits multi-modèle du cycle 202611 absents")
+def test_score_maps_and_forecast_maps_share_one_dry_mask():
+    """The mask of a skill map is, cell by cell, the mask of the forecast map."""
+    from eccas_s2s.io.netcdf import open_cf
+    from eccas_s2s.operations.dry_season import DryMasks
+    from eccas_s2s.settings import load_cycle
+
+    masks = DryMasks(load_cycle(str(CYCLE_202611)))
+    for kind, scale, key in (("raw", "season", "season_m0"), ("calibrated", "month", "month_m2")):
+        with open_cf(MME_202611 / kind / "precip" / scale / "equal" / "cumul" / f"{key}.nc") as ds:
+            stored, inside = ds["dry_mask"].load() == 1, ds["cumul"].notnull().load()
+            ours = masks.of(ds["cumul"], "precip", scale, key)
+        assert ours.sum() > 0
+        assert (ours.values[inside.values] == stored.values[inside.values]).all()

@@ -42,12 +42,11 @@ from eccas_s2s.core.geo import mask_like
 from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
 from eccas_s2s.io.netcdf import save as save_cf
-from eccas_s2s.operations import c3s_totals, obs_chirps, obs_era5
+from eccas_s2s.operations import c3s_totals
+from eccas_s2s.operations.dry_season import annual_normal, observed_normal
 from eccas_s2s.operations.calibrate_hindcast import (calibrators_for, model_on_grid,
                                                      observation_on_grid)
-from eccas_s2s.operations.skill_raw import (AGGREGATION, OBS_VARIABLE, hindcast_streams,
-                                            horizon_days)
-from eccas_s2s.obs.climatology import obs_period_totals
+from eccas_s2s.operations.skill_raw import hindcast_streams, horizon_days
 from eccas_s2s.obs.regrid import match_model_grid
 from eccas_s2s.products.forecast import ForecastContext, combine, product_values
 from eccas_s2s.provenance import RunContext
@@ -132,41 +131,6 @@ def _forecast_and_hindcast(cfg, model: str, variable: str, scale: str, period: s
     return forecast, hindcast
 
 
-def _annual_normal(cfg, variable: str, resolution: str):
-    """
-    Mean annual total of each cell over the reference normal, on the chosen grid.
-
-    The seasonality of a cell — what share of its year a period carries — is a
-    property of the climate, so it is read on the **observation**, for the raw
-    products as for the calibrated ones. It is what the relative dry mask
-    compares the period climatology with, cell by cell.
-    """
-    y0, y1 = [int(v) for v in cfg.reference_period("obs_normal")]
-    if variable == "precip":
-        _, months = obs_chirps.load_archives(cfg, resolution)
-    else:
-        _, mon_ds = obs_era5.load_archives(cfg, resolution)
-        months = mon_ds[OBS_VARIABLE[variable]]
-    months = months.sel(time=slice(f"{y0}-01-01", f"{y1}-12-31"))
-    how = AGGREGATION[variable]
-    yearly = months.groupby("time.year")
-    yearly = yearly.sum("time") if how == "sum" else yearly.mean("time")
-    return yearly.mean("year").load()
-
-
-def _observed_normal(cfg, variable: str, scale: str, periods, resolution: str):
-    """Observed series of the periods over the reference normal, on the chosen grid."""
-    years = list(range(*[int(v) for v in cfg.reference_period("obs_normal")]))
-    years.append(years[-1] + 1)
-    if variable == "precip":
-        dekads, months = obs_chirps.load_archives(cfg, resolution)
-    else:
-        dek_ds, mon_ds = obs_era5.load_archives(cfg, resolution)
-        name = OBS_VARIABLE[variable]
-        dekads, months = dek_ds[name], mon_ds[name]
-    return obs_period_totals(dekads, months, periods, years, how=AGGREGATION[variable]).load()
-
-
 def run(config: str, variables=("precip",), scales=None, models=None, kinds=("raw", "calibrated"),
         selection=None, schemes=SCHEMES, dry_method=None) -> RunContext:
     cfg = load_cycle(config)
@@ -192,11 +156,11 @@ def run(config: str, variables=("precip",), scales=None, models=None, kinds=("ra
                     continue
                 for kind in kinds:
                     resolution = "1p0" if kind == "raw" else "0p25"
-                    normal = _observed_normal(cfg, variable, scale, periods, resolution)
+                    normal = observed_normal(cfg, variable, scale, periods, resolution)
                     mask = mask_like(cfg.raw["paths"]["shapefile"],
                                      normal.isel(year=0, period=0, drop=True))
                     normal = normal.where(mask)
-                    annual = _annual_normal(cfg, variable, resolution).where(mask)
+                    annual = annual_normal(cfg, variable, resolution).where(mask)
                     for period in periods:
                         rows += _one_period(cfg, ctx, variable, scale, period, kind, selected,
                                             normal.sel(period=period.key, drop=True), mask,

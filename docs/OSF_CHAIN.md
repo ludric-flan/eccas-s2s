@@ -265,6 +265,18 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   à 15 % de son total annuel normal **ou** à 30 mm, seuils donnés pour trois mois et mis à
   l'échelle de la période (un tiers pour un mois, jours/91,3 pour une décade). Le masque se lit
   dans la **climatologie** de la maille, pas dans la prévision.
+- **Masque sec sur les scores (03/12/2026).** Le même masque, calculé une seule fois par
+  `eccas_s2s/operations/dry_season.py` (qui fournit aussi les normales du multi-modèle), est
+  appliqué aux **cartes de scores** de pluie — modèles seuls et multi-modèle, brut, calibré et
+  gain : les mailles sèches y sont **hachurées** (sable pâle, hachures grises, légende « dry
+  mask ») et leur score n'est pas tracé. Hachures et non gris, parce que le gris veut déjà dire
+  « score négatif » sur ces cartes. Raison : en NDJ 2026-27 le nord du Tchad, en saison sèche,
+  affichait un RPSS calibré supérieur à 0,5, valeur sans signification quand les années du
+  hindcast sont presque toutes à zéro. Les **netCDF des scores gardent toutes les mailles** :
+  `medians_outside_dry_mask()` relit les médianes hors masque (OP_10), et `--no-dry-mask`
+  (`run_plot_skill_raw.py`) trace tout. Les synthèses `skill_*_summary.csv` et les registres
+  restent calculés sur le masque CEEAC entier. Pour 202611, le masque couvre 30 à 46 % de la
+  CEEAC selon la saison.
 - **Dates des cumuls C3S :** le champ de l'échéance +24 h (daté du 2 à 00 UTC) contient la pluie du **1er**. L'ancienne chaîne décalait toutes les périodes d'un jour ; la chaîne OSF les aligne sur le calendrier des observations. Voir le notebook 00, section 4.
 - **Périodes complètes uniquement :** une période qui dépasse l'horizon du modèle n'est pas produite.
 - **Indicateurs de saison :** produits seulement si toute leur fenêtre de référence est dans la prévision ; une fenêtre déjà commencée n'est pas complétée avec des observations.

@@ -19,7 +19,11 @@ right, and under the map the sentence that tells the reader what counts as good
 skill for that metric.
 
 Only the cells of the CEEAC mask are drawn — exactly the cells on which the
-score was computed.
+score was computed. For rainfall, the cells of the **dry mask** of the period
+(the one of the forecast maps, IRI criterion on the observed normal) are
+hatched and their score is not drawn: a tercile score means nothing where the
+season brings almost no rain (:mod:`eccas_s2s.operations.dry_season`). The
+netCDF files keep every cell; ``--no-dry-mask`` draws them all.
 
 Output::
 
@@ -38,6 +42,7 @@ import argparse
 import xarray as xr
 
 from eccas_s2s.io.netcdf import open_cf
+from eccas_s2s.operations.dry_season import DryMasks
 from eccas_s2s.operations.skill_raw import score_paths, skill_dir
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
@@ -116,7 +121,7 @@ def _metrics_of(folder, deciding: str, wanted, kind: str = "raw",
 
 def run(config: str, metrics="deciding", scales=None, variables=None, models=None,
         systems=("c3s", "nmme", "mme"), products=None, kind: str = "raw",
-        methods=None) -> RunContext:
+        methods=None, dry_mask: bool = True) -> RunContext:
     """
     Draw the skill maps of one tree.
 
@@ -125,6 +130,9 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
     only the **recommended** method of each product is drawn, read from
     ``registry/calibration_methods.csv``: that is the map a forecaster needs, the
     others being available on request through ``methods``.
+
+    ``dry_mask`` hatches the dry cells of each rainfall period (see the module
+    docstring); ``False`` draws the score everywhere.
     """
     cfg = load_cycle(config)
     # the gains live in the calibrated tree, beside the scores they compare
@@ -136,9 +144,12 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
     logo = cfg.raw["paths"].get("logo")
     extent = tuple(cfg.domains["domain"]["map_extent"])
     init = cfg.init_date.date()
+    dry = DryMasks(cfg) if dry_mask else None
 
     with RunContext(cfg, step=f"plot_skill_{kind}") as ctx:
         ctx.record_parameter("kind", kind)
+        ctx.record_parameter("dry_mask", (cfg.thresholds.get("precip", {}).get("dry_mask", {})
+                                          .get("method", "iri")) if dry_mask else "none")
         ctx.record_parameter("metrics", metrics if isinstance(metrics, str) else list(metrics))
         pattern = "*/*/*/*/*" if tree == "calibrated" else "*/*/*/*"
         folders = sorted((root / "netcdf").glob(pattern))
@@ -190,6 +201,8 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
                     # the title carries the period alone; its exact window is in
                     # the netCDF and would only crowd the figure
                     fr = str(da["label_fr"].sel(period=key).values).split(" (")[0]
+                    period_dry = (dry.of(da.sel(period=key), variable, scale, key)
+                                  if dry is not None else None)
                     for cat in cats:
                         field, name, extra = da.sel(period=key), key, ""
                         if cat is not None:
@@ -206,7 +219,7 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
                                    f"\n{word} {metric_title(metric.replace('gain_', ''))}"
                                    f"{' · ' + method if method else ''} — {fr}"),
                             subtitle=f"Init : {init}   |   Hindcast Period : {hind}",
-                            output_path=out)
+                            dry=period_dry, output_path=out)
                         ctx.record_output(out, role="skill_map", system=system, model=model,
                                           variable=variable, scale=scale, product=product,
                                           metric=metric, period=key)
@@ -233,10 +246,12 @@ def main(argv=None):
     ap.add_argument("--models", nargs="+")
     ap.add_argument("--systems", nargs="+", default=["c3s", "nmme", "mme"],
                     choices=["c3s", "nmme", "mme"])
+    ap.add_argument("--no-dry-mask", action="store_true",
+                    help="pluie : tracer le score aussi dans les mailles du masque sec")
     args = ap.parse_args(argv)
     metrics = args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics)
     run(args.config, metrics, args.scales, args.variables, args.models, args.systems,
-        args.products, kind=args.kind, methods=args.methods)
+        args.products, kind=args.kind, methods=args.methods, dry_mask=not args.no_dry_mask)
 
 
 if __name__ == "__main__":
