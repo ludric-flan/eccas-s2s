@@ -558,8 +558,15 @@ DRY_SCORE_FACE = "#F3EFE6"
 DRY_SCORE_HATCH = "#7A7A7A"
 
 
-def _hatch_dry_cells(ax, field, dry_cells: np.ndarray, shapefile=None):
-    """Cover the dry cells, cell by cell, with the hatched sand, and say so in a legend."""
+def _hatch_dry_cells(ax, field, dry_cells: np.ndarray, shapefile=None, clip=None):
+    """
+    Cover the dry cells, cell by cell, with the hatched sand, and say so in a legend.
+
+    ``clip`` is the CEEAC clip already computed for the score mesh, reused
+    rather than read again from the shapefile. The patch is added as a plain
+    artist: ``add_patch`` would recompute the data limits over thousands of
+    cells — a second per map at 0.25° — for an extent that is fixed anyway.
+    """
     import cartopy.crs as ccrs
     from matplotlib.patches import Patch, PathPatch
 
@@ -569,8 +576,11 @@ def _hatch_dry_cells(ax, field, dry_cells: np.ndarray, shapefile=None):
     patch = PathPatch(path, transform=ccrs.PlateCarree()._as_mpl_transform(ax),
                       facecolor=DRY_SCORE_FACE, edgecolor=DRY_SCORE_HATCH, hatch="////",
                       linewidth=0.0, zorder=1.8)
-    ax.add_patch(patch)
-    clip_to_shapefile(patch, ax, shapefile)
+    ax.add_artist(patch)
+    if clip is not None:
+        patch.set_clip_path(clip)
+    else:
+        clip_to_shapefile(patch, ax, shapefile)
     ax.legend(handles=[Patch(facecolor=DRY_SCORE_FACE, edgecolor=DRY_SCORE_HATCH, hatch="////",
                              label="dry mask")],
               loc="lower left", fontsize=8, framealpha=0.9)
@@ -631,7 +641,8 @@ def map_score(field, *, metric: str, variable: str = "precip", shapefile=None, l
     if shading == "gouraud":
         clip_to_shapefile(mesh, ax, shapefile)
     if dry_cells is not None and dry_cells.any():
-        _hatch_dry_cells(ax, field, dry_cells, shapefile)
+        _hatch_dry_cells(ax, field, dry_cells, shapefile,
+                         clip=mesh.get_clip_path() if shading == "gouraud" and shapefile else None)
 
     centre = (left + ax_w / 2) / fig_w
     if title_text:
