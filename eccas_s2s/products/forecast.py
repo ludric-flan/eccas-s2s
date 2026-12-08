@@ -199,8 +199,10 @@ def _spi_classes(dist, ctx: ForecastContext, member_dim: str, own: bool,
         pooled = hindcast.stack(sample=[d for d in (YEAR, member_dim) if d in hindcast.dims])
         alpha, theta, p0, valid = fit_gamma(pooled.transpose("sample", ...).values)
         spi = xr.apply_ufunc(lambda v: cumul_to_spi(v, alpha, theta, p0, valid), dist.members)
-        p_dry = (spi < -SPI_CLASS_BOUND).mean(member_dim)
-        p_wet = (spi > SPI_CLASS_BOUND).mean(member_dim)
+        # no gamma, no SPI: the cell stays empty instead of reading "100 % normal"
+        known = spi.notnull().any(member_dim)
+        p_dry = (spi < -SPI_CLASS_BOUND).mean(member_dim).where(known)
+        p_wet = (spi > SPI_CLASS_BOUND).mean(member_dim).where(known)
     else:
         low, high = ctx.spi_thresholds
         p_dry = dist.prob_below(low)

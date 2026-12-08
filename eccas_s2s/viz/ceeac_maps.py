@@ -714,8 +714,60 @@ def _ramp(name: str, n: int = 6, lo: float = 0.22, hi: float = 0.95) -> list:
 
 #: SPI classes, with the colours of the reference chain: dry in oranges, normal
 #: in greens, wet in blues — the same dominant-class reading as the terciles
-SPI_CLASS_COLORS = {"BN": _ramp("Oranges"), "NN": _ramp("Greens"), "AN": _ramp("Blues")}
-SPI_CLASS_LABEL = {"BN": "SPI sec (< −1)", "NN": "SPI normal", "AN": "SPI humide (> +1)"}
+SPI_CLASS_COLORS = {"BN": _ramp("Oranges"), "NN": _ramp("Greens", 5), "AN": _ramp("Blues")}
+SPI_CLASS_LABEL = {"BN": "Dry, SPI < −1 (clim. 16 %)", "NN": "Normal SPI (clim. 68 %)",
+                   "AN": "Wet, SPI > +1 (clim. 16 %)"}
+#: what each class is worth before any forecast: by construction of the SPI, 16 %
+#: of the years are below −1, 68 % in between and 16 % above +1
+SPI_CLASS_CLIMATOLOGY = {"BN": 15.87, "NN": 68.27, "AN": 15.87}
+#: first class of each bar (decision D56): the probability at which the **odds**
+#: of the class have grown as much as those of a tercile going from 33 to 40 %
+#: (× 1.33), that is 20 % for a tail and 74 %, rounded to 75 %, for the normal
+#: class. The next classes of the tails follow the tercile classes 50, 60, 70 …
+#: for the same shift of the distribution.
+SPI_CLASS_BINS = {"BN": [20, 30, 40, 50, 60, 75, 100], "NN": [75, 80, 85, 90, 95, 100],
+                  "AN": [20, 30, 40, 50, 60, 75, 100]}
+
+
+def dominant_category(values, climatology=None, floors=None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Dominant category of each cell, and whether it is strong enough to be shown.
+
+    ``values`` are probabilities in %, category axis first. A category dominates
+    when its **odds**, compared with its climatological odds, grow more than
+    those of the others. For terciles the three climatologies are equal and this
+    is simply the highest probability; for the SPI classes (16 / 68 / 16 %) it is
+    what lets a doubled drought risk appear, where the highest probability would
+    paint every map "normal". ``floors`` holds the probability below which each
+    category is left white.
+    """
+    n = values.shape[0]
+    clim = np.asarray(climatology if climatology is not None else [100.0 / n] * n, dtype=float)
+    floors = np.asarray(floors if floors is not None else [RCC_BINS[0]] * n, dtype=float)
+    shape = (n,) + (1,) * (values.ndim - 1)
+    finite = np.isfinite(values).all(axis=0)
+    p = np.clip(np.where(np.isfinite(values), values, 0.0), 0.0, 99.999)
+    ratio = (p / (100.0 - p)) / (clim / (100.0 - clim)).reshape(shape)
+    # a category under its own floor never hides one that passes it
+    passing = p >= floors.reshape(shape) - 1e-9
+    index = np.argmax(np.where(passing, ratio, -1.0), axis=0)
+    return index, finite & passing.any(axis=0)
+
+
+def dry_to_border(field, dry) -> np.ndarray:
+    """
+    Dry mask carried to the cells that straddle the CEEAC boundary.
+
+    Those cells have their centre outside the CEEAC, hence no value and no mask,
+    yet part of them lies inside: each takes the state of its nearest cell, so
+    that the grey reaches the border instead of leaving a coloured fringe.
+    """
+    inside = field.notnull()
+    if "category" in inside.dims:
+        inside = inside.any("category")
+    flag = np.asarray(dry.fillna(False).values if hasattr(dry, "fillna") else dry, dtype=bool)
+    state = np.where(flag, 1.0, np.where(inside.values, 0.0, np.nan))
+    return np.asarray(_nearest_filled(inside.copy(data=state))) >= 0.5
 
 
 @offscreen_when_saved
@@ -723,7 +775,7 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
                          extent=DEFAULT_EXTENT, title="", subtitle="", output_path=None,
                          dry_mask=None, map_width: float = 5.4, category_dim="category",
                          palette=None, category_labels=None, caption=None,
-                         caption_mono: bool = False):
+                         caption_mono: bool = False, bins=None, climatology=None):
     """
     The tercile forecast map of the bulletins: one dominant category per cell.
 
@@ -734,6 +786,10 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
     user could act on, and colouring it would suggest otherwise. The dry mask is
     drawn in sand, as in the reference chain — a probability of rainfall category
     means little where the season brings less than a millimetre.
+
+    ``bins`` and ``climatology`` (one entry per category) serve categories that
+    are not equally likely, such as the SPI classes: see
+    :func:`dominant_category`.
 
     The three ramps are shown as three separate colour bars, because they are
     three different quantities: a reader must never compare an orange 60 % with a
@@ -746,10 +802,16 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
     palette = palette or RCC_TERCILE_COLORS["precip" if variable == "precip" else "temperature"]
     labels = category_labels or RCC_CATEGORY_LABEL
     cats = [str(c) for c in prob[category_dim].values]
-    values = prob.transpose(category_dim, "latitude", "longitude").values * 100.0
-    dominant = np.nanargmax(np.where(np.isfinite(values), values, -1), axis=0)
-    strongest = np.nanmax(values, axis=0)
-    finite = np.isfinite(strongest)
+    values = percent = prob.transpose(category_dim, "latitude", "longitude").values * 100.0
+    bins = bins or {}
+    edges = {c: list(bins.get(c, RCC_BINS)) for c in cats}
+    dominant, shown = dominant_category(
+        values, [climatology[c] for c in cats] if climatology else None,
+        [edges[c][0] for c in cats])
+    finite = np.isfinite(values).all(axis=0)
+    if dry_mask is not None:                   # nothing is drawn under the grey
+        dry = dry_to_border(prob.transpose(category_dim, "latitude", "longitude"), dry_mask)
+        finite, shown = finite & ~dry, shown & ~dry
 
     lon_span, lat_span = extent[1] - extent[0], extent[3] - extent[2]
     ax_w = float(map_width)
@@ -769,7 +831,7 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
                       projection=ccrs.PlateCarree())
     setup_ax(ax, extent, shapefile, left_labels=True, right_labels=False, bottom_labels=True)
 
-    weak = finite & (strongest < RCC_BINS[0])
+    weak = finite & ~shown
     ax.pcolormesh(prob["longitude"], prob["latitude"], np.where(weak, 1.0, np.nan),
                   cmap=ListedColormap([NO_DOMINANT_COLOR]), shading="nearest",
                   transform=ccrs.PlateCarree())
@@ -779,9 +841,9 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
         colours = palette.get(cat, palette["NN"])
         cmap = ListedColormap(colours)
         cmap.set_over(colours[-1])
-        norm = BoundaryNorm(RCC_BINS, cmap.N)
-        region = finite & (dominant == index) & (strongest >= RCC_BINS[0])
-        field = np.where(region, strongest, np.nan)
+        norm = BoundaryNorm(edges[cat], cmap.N)
+        region = shown & (dominant == index)
+        field = np.where(region, percent[index], np.nan)
         # smoothed **inside** the category and nowhere else: the values are the
         # ones of the file, the shading only interpolates the colour between two
         # cells that carry the same category, and the mesh is clipped to those
@@ -809,7 +871,6 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
     # the dry cells are painted last, over the categories: a category drawn
     # there would be read as a forecast, and the mask exists to say there is none
     if dry_mask is not None:
-        dry = np.asarray(dry_mask.values if hasattr(dry_mask, "values") else dry_mask)
         sand = ax.pcolormesh(prob["longitude"], prob["latitude"], np.where(dry, 1.0, np.nan),
                              cmap=ListedColormap([DRY_COLOR]), shading="nearest",
                              transform=ccrs.PlateCarree(), zorder=2.0)
@@ -824,8 +885,9 @@ def map_tercile_forecast(prob, *, variable="precip", shapefile=None, logo=None,
         cax = fig.add_axes([(left + ax_w + 0.30) / fig_w,
                             (foot + ax_h - (row + 1) * bar_h - row * gap) / fig_h,
                             0.20 / fig_w, bar_h / fig_h])
-        cbar = fig.colorbar(meshes[cat], cax=cax, orientation="vertical", ticks=RCC_BINS)
-        cbar.set_label(f"{labels.get(cat, cat)} (%)", fontsize=8.5)
+        cbar = fig.colorbar(meshes[cat], cax=cax, orientation="vertical", ticks=edges[cat])
+        cbar.set_label(f"{labels.get(cat, cat)} (%)" if not climatology else labels.get(cat, cat),
+                       fontsize=8.5)
         cbar.ax.tick_params(labelsize=7.5)
 
     handles = [Patch(facecolor=NO_DOMINANT_COLOR, edgecolor="black",
@@ -899,7 +961,10 @@ SHARE_LEVELS = [1, *range(5, 95, 5)]
 SPI_DET_COLORS = [(0.00, "#8c2d04"), (0.20, "#cc4c02"), (0.40, "#fec44f"),
                   (0.50, "#ffffff"), (0.60, "#a1d99b"), (0.80, "#31a354"),
                   (1.00, "#00441b")]
-SPI_LEVELS = [-3, -2.5, -2, -1.5, -1, -0.5, 0.5, 1, 1.5, 2, 2.5, 3]
+#: the published SPI is a mean over the members and the models, three times less
+#: variable than an observed SPI: a first class at ±0.25 — a tercile probability
+#: of about 43 % — shows the signal the terciles show (decision D56)
+SPI_LEVELS = [-3, -2.5, -2, -1.5, -1, -0.5, -0.25, 0.25, 0.5, 1, 1.5, 2, 2.5, 3]
 #: exceedance probabilities: the continuous scale of the reference chain
 PROB_CMAP_COLORS = [(0.00, "#ffffff"), (0.10, "#d9f0d3"), (0.30, "#1a9641"),
                     (0.50, "#ffff00"), (0.70, "#fdae61"), (1.00, "#d7191c")]
@@ -1060,7 +1125,7 @@ def map_product(field, *, product: str, scale: str, variable: str = "precip", dr
     # forecast says nothing a user could act on, and a colour there would
     # suggest otherwise
     if dry is not None:
-        painted = np.where(np.asarray(dry.fillna(False).values, dtype=bool), 1.0, np.nan)
+        painted = np.where(dry_to_border(field, dry), 1.0, np.nan)
         sand = ax.pcolormesh(field["longitude"], field["latitude"], painted,
                              cmap=ListedColormap([DRY_COLOR]), shading="nearest",
                              transform=ccrs.PlateCarree(), zorder=1.8)

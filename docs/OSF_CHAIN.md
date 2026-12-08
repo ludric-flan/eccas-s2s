@@ -287,6 +287,13 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   changement de convention du masque, `run_skill_raw.py --from-maps` puis
   `run_calibrate_hindcast.py --rebuild-tables` refont tables et registres en une dizaine de
   minutes. Effet sur 202611 : 77 décisions de calibration sur 208 changent.
+- **Cartes du SPI (D56, 08/12/2026).** Les classes SPI n'ont pas la même fréquence normale
+  (16 % sec, 68 % normal, 16 % humide) : la plus probable est presque toujours « normal ». Une
+  classe **domine** donc quand sa chance, rapportée à sa fréquence normale, augmente le plus
+  (rapport des cotes), et n'est tracée qu'à partir du seuil équivalent aux 40 % des terciles :
+  **20 %** pour sec et humide, **75 %** pour normal ; blanc sinon (`dominant_category`,
+  `SPI_CLASS_BINS`). SPI déterministe : premier palier à ±0,25, parce qu'une moyenne de membres
+  et de modèles varie trois fois moins qu'un SPI observé. Seuil de pluie nulle : 0,1 mm.
 - **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
   d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
   `run_skill_multimodel` reprennent les scores existants du même mois quand les données

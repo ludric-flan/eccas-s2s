@@ -10,11 +10,13 @@ there:
 * **terciles**, categorical: the dominant category of each cell, in the
   probability classes of the Draft annex (40-50 … 90-100 %), one colour bar per
   category;
-* **SPI classes**, the same dominant-class reading, with the colours of the
-  reference chain — dry in oranges, normal in greens, wet in blues;
+* **SPI classes**, the same dominant-class reading, each class being compared
+  with its own climatology (16 / 68 / 16 %): coloured from 20 % for dry and wet,
+  from 75 % for normal, white when none dominates (D56); dry in oranges, normal
+  in greens, wet in blues;
 * **anomaly**: the nine brown-to-green bands of the reference, with its levels
   per time scale (±200 mm for a season, ±100 mm for a month);
-* **SPI**: the diverging brown-white-green scale, cut at ±0,5 … ±3;
+* **SPI**: the diverging brown-white-green scale, cut at ±0,25, ±0,5 … ±3;
 * **exceedance of a millimetre threshold**: the continuous white → green →
   yellow → orange → red scale of the reference, 0 to 100 %, a tick every 5 %;
 * **tercile, quintile and median probabilities**: one ramp per product
@@ -42,8 +44,9 @@ from eccas_s2s.io.netcdf import open_cf
 from eccas_s2s.operations.multimodel import multimodel_dir
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
-from eccas_s2s.viz.ceeac_maps import (SPI_CLASS_COLORS, SPI_CLASS_LABEL, map_product,
-                                      map_tercile_forecast, product_style)
+from eccas_s2s.viz.ceeac_maps import (SPI_CLASS_BINS, SPI_CLASS_CLIMATOLOGY, SPI_CLASS_COLORS,
+                                      SPI_CLASS_LABEL, map_product, map_tercile_forecast,
+                                      product_style)
 
 VARIABLE_LABEL = {"precip": "Rainfall", "t2m": "Mean temperature",
                   "tmax": "Maximum temperature", "tmin": "Minimum temperature"}
@@ -179,6 +182,8 @@ def run(config: str, variables=("precip",), scales=None, kinds=("raw", "calibrat
                         title=f"{head}\n{sub_head}", subtitle=subtitle, dry_mask=dry,
                         palette=SPI_CLASS_COLORS if spi else None,
                         category_labels=SPI_CLASS_LABEL if spi else None,
+                        bins=SPI_CLASS_BINS if spi else None,
+                        climatology=SPI_CLASS_CLIMATOLOGY if spi else None,
                         caption=caption, caption_mono=mono, output_path=out)
                 else:
                     # the colour bar is labelled like the header, in the wording
