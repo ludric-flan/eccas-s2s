@@ -128,9 +128,9 @@ pour la pluie.
 | événement | `categorie_BN/AN`, `quintile_bas/haut`, `depassement_median`, `depassement_<mm>` | BSS | BSS débiaisé, ROC − 0,5 |
 
 - **Deux conventions de lecture.** Un produit défini par une **position dans la distribution**
-  (terciles, P20, médiane, P80, classes SPI, SPI) est lu dans la climatologie **du modèle
-  lui-même** en LOYO, comme `run_forecast_v2` ; un produit défini en **valeur absolue** (cumul,
-  anomalie, seuil en mm) est lu contre le seuil **observé**. Le premier survit au biais, le
+  (terciles, P20, médiane, P80, classes SPI, SPI) ou par un **écart** (anomalie, D57) est lu dans
+  la climatologie **du modèle lui-même** en LOYO, comme `run_forecast_v2` ; un produit défini en **valeur absolue** (cumul,
+  seuil en mm) est lu contre le seuil **observé**. Le premier survit au biais, le
   second le subit — et c'est ce que la phase P2 doit établir. Côté observation, tous les seuils
   viennent de l'observation en LOYO. Le basculement est porté par l'attribut
   `uses_own_climatology` de la distribution : la loi calibrée de P3, qui vit déjà sur l'échelle
@@ -294,6 +294,16 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   **20 %** pour sec et humide, **75 %** pour normal ; blanc sinon (`dominant_category`,
   `SPI_CLASS_BINS`). SPI déterministe : premier palier à ±0,25, parce qu'une moyenne de membres
   et de modèles varie trois fois moins qu'un SPI observé. Seuil de pluie nulle : 0,1 mm.
+- **Références des scores (D57, 08/12/2026).** Une prévision sans information ne doit pas gagner
+  de skill. Référence : moyenne des autres années (cumul), 0 (anomalie et SPI, déjà LOYO), 1/3
+  par tercile, **16 / 68 / 16 %** (classes SPI), fréquence de l'échantillon (événements et seuils
+  en mm ; la fréquence des autres années a été essayée et écartée : une climatologie lissée, sans
+  prévision, y gagnait +0,025). Les valeurs notées sont celles qui sont publiées : l'anomalie
+  brute est prise sur la climatologie du modèle lui-même (son biais ne pénalise plus l'ACC), et
+  le SPI calibré est la moyenne calibrée lue dans la gamma **observée**. Avant, une prévision
+  vide gagnait +0,17 de RPSS sur les classes SPI et le SPI calibré était noté sur une autre
+  valeur que celle de la carte. Tests : `tests/test_osf_references.py`. Les scores du cycle
+  202609 gardent l'ancienne notation ; ils ne sont pas réutilisables.
 - **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
   d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
   `run_skill_multimodel` reprennent les scores existants du même mois quand les données
@@ -363,21 +373,22 @@ Deux familles :
 | Notebook | Type | Contenu |
 |---|---|---|
 | `pedagogiques/00_P0_fondations.ipynb` | pédagogique | configuration, provenance, périodes, dates des cumuls, faisabilité agro |
-| `pedagogiques/01_observations_chirps.ipynb` | pédagogique | QC CHIRPS, cumuls calendaires, normales et percentiles par maille, passage à 1°, sensibilité à la période de référence |
+| `pedagogiques/01_observations_chirps.ipynb` | pédagogique | QC CHIRPS, cumuls calendaires, normales et percentiles par maille, masque sec, passage à 1°, sensibilité à la période de référence |
 | `pedagogiques/02_cumuls_c3s.ipynb` | pédagogique | cumuls C3S par période, biais de moyenne et de variabilité des modèles bruts |
 | `operationnels/OP_01_telechargement_qc_c3s.ipynb` | opérationnel | téléchargement C3S + contrôle qualité + horizon commun |
 | `operationnels/OP_02_reference_chirps.ipynb` | opérationnel | mise à jour de l'année CHIRPS en cours, puis archive + normales (idempotent) |
-| `pedagogiques/03_temperature_nmme.ipynb` | pédagogique | référence ERA5, percentiles extrêmes par maille, biais de température des modèles, NMME |
+| `pedagogiques/03_temperature_nmme.ipynb` | pédagogique | référence ERA5, percentiles extrêmes par maille, biais de température des modèles ; pourquoi NMME est suspendu |
 | `operationnels/OP_03_cumuls_c3s.ipynb` | opérationnel | cumuls C3S par période |
 | `operationnels/OP_04_reference_temperature_era5.ipynb` | opérationnel | téléchargement ERA5 horaire → journalier, archive et normales |
 | `operationnels/OP_05_temperatures_c3s.ipynb` | opérationnel | téléchargement et périodes de T2m, Tmax, Tmin |
 | `operationnels/OP_06_nmme.ipynb` | opérationnel | téléchargement NMME et valeurs par mois et saison — **suspendu** (NMME désactivé) |
 | `operationnels/OP_07_skill_brut.ipynb` | opérationnel | scores bruts, cartes et diagrammes (P2) |
-| `pedagogiques/04_skill_brut.ipynb` | pédagogique | lecture des scores bruts, cartes et diagrammes |
-| `pedagogiques/05_calibration.ipynb` | pédagogique | pourquoi une méthode par produit, lire un gain sans se tromper, pourquoi l'anomalie et le SPI restent bruts |
+| `pedagogiques/04_skill_brut.ipynb` | pédagogique | lecture des scores bruts, cartes et diagrammes ; masque sec et références (cycle 202611) |
+| `pedagogiques/05_calibration.ipynb` | pédagogique | pourquoi une méthode par produit, lire un gain sans se tromper, ce que la calibration peut et ne peut pas apporter à l'anomalie et au SPI (cycle 202611) |
+| `pedagogiques/06_multimodele_spi.ipynb` | pédagogique | multi-modèle et poids, calcul du SPI, lecture des classes SPI, réutilisation des scores (cycle 202611) |
 | `operationnels/OP_08_calibration.ipynb` | opérationnel | calibration, scores calibrés, comparaison, registre du cycle, cartes de gain et diagrammes ; `RECONSTRUIRE = True` pour reprendre après une interruption |
 | `operationnels/OP_09_multimodele.ipynb` | opérationnel | produits multi-modèles brut et calibré (3 schémas de poids), cartes de prévision, part du total annuel |
-| `operationnels/OP_10_verification_multimodele.ipynb` | opérationnel | vérification du multi-modèle (scores, cartes, diagrammes) et comparaison aux modèles seuls ; ≈ 6 h la première fois qu'un mois d'initialisation est traité, quelques minutes ensuite |
+| `operationnels/OP_10_verification_multimodele.ipynb` | opérationnel | vérification du multi-modèle (scores, cartes, diagrammes) et comparaison aux modèles seuls ; ≈ 10 h la première fois qu'un mois d'initialisation est traité, quelques minutes ensuite |
 
 ## Git
 
