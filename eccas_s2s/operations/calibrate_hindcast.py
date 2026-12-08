@@ -48,12 +48,14 @@ from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
 from eccas_s2s.operations import obs_chirps, obs_era5
 from eccas_s2s.calibrate.products import methods_for
-from eccas_s2s.operations.skill_raw import (AGGREGATION, MIN_FRACTION, OBS_VARIABLE,
-                                            SYSTEM_SCALES, _load_hindcast, hindcast_streams,
-                                            horizon_days, product_summary_rows, skill_dir,
-                                            split_skill_name, write_product_netcdf)
-from eccas_s2s.obs.climatology import obs_period_totals
-from eccas_s2s.io.netcdf import open_cf
+from eccas_s2s.operations.dry_season import DryMasks
+from eccas_s2s.operations.hindcast_scores import (Signatures, block_name, forget, record,
+                                                  reuse_or_none)
+from eccas_s2s.operations.skill_raw import (SYSTEM_SCALES, _load_hindcast, hindcast_streams,
+                                            horizon_days, mme_columns, open_metric_files,
+                                            product_label, product_summary_rows, skill_dir,
+                                            write_product_netcdf)
+from eccas_s2s.obs.climatology import AGGREGATION, OBS_VARIABLE, obs_period_totals
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.registry import CALIBRATION, merge_rows, write_register
 from eccas_s2s.settings import load_cycle
@@ -148,7 +150,16 @@ def _summary(dist, obs: xr.DataArray, variable: str, year_dim: str = "year") -> 
 
 def run(config: str, systems=("c3s",), variables=("precip",), models=None, scales=("month", "season"),
         families=FAMILIES, selection=None, metrics: str = "deciding",
-        min_improved: float = 0.5) -> RunContext:
+        min_improved: float = 0.5, reuse: bool = True) -> RunContext:
+    """
+    Calibrate the hindcasts, score them and choose the methods of the register.
+
+    ``reuse`` keeps the scores already computed for this initialisation month
+    when the data and the settings are the same
+    (:mod:`eccas_s2s.operations.hindcast_scores`); the tables and the register
+    are rebuilt in any case, on the cells in season. The calibrated hindcasts
+    themselves (``calibrated/<cycle>/``) stay in the cycle that computed them.
+    """
     cfg = load_cycle(config)
     out_root = calibrated_dir(cfg)
     skill_root = skill_dir(cfg, "calibrated")
@@ -168,8 +179,38 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
         ctx.record_parameter("cross_validation", cfg.cv_scheme)
         ctx.record_parameter("metrics", metrics)
         ctx.record_parameter("min_improved", min_improved)
+        dry = DryMasks(cfg)
+        ctx.record_parameter("dry_mask", dry.convention())
         summary_rows_all: list = []
         comparison_rows: list = []
+        ctx.record_parameter("reuse", reuse)
+        signatures, reused, work = Signatures(cfg), set(), []
+        for system in systems:          # what is left to compute, known before starting
+            candidates = (list(cfg.c3s_models) if system == "c3s"
+                          else list(cfg.raw["systems"]["nmme"]["models"]))
+            for model in [m for m in candidates if models is None or m in models]:
+                for variable in variables:
+                    asked = [s for s in scales if s in SYSTEM_SCALES[system]]
+                    for stream, names in hindcast_streams(cfg, system, model, variable,
+                                                          asked).items():
+                        periods = cfg.periods_for(horizon_days(cfg, system, model),
+                                                  tuple(names), selection=selection) \
+                            if names else []
+                        for scale in names:
+                            wanted = _signatures_of(signatures, system, model, variable, scale,
+                                                    stream, periods, metrics, families)
+                            block = block_name("calibrated", system, model, scale, variable)
+                            if reuse and wanted and reuse_or_none(cfg, block, wanted, ctx):
+                                reused.add((system, model, scale, variable))
+                                continue
+                            forget(cfg, block)
+                            work.append((system, model, scale, variable, wanted,
+                                         len([p for p in periods if p.scale == scale])))
+        signed = {w[:4]: w[4] for w in work}
+        n_methods = {v: len(calibrators_for(v, True, families)) for v in variables}
+        progress = ctx.progress(sum(w[5] * n_methods[w[3]] for w in work),
+                                "calibration (modèle × période × méthode)",
+                                warmup=max(n_methods.values(), default=1))
 
         for system in systems:
             candidates = (list(cfg.c3s_models) if system == "c3s"
@@ -181,6 +222,8 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                         continue
                     groups = hindcast_streams(cfg, system, model, variable, sys_scales)
                     for stream, stream_scales in groups.items():
+                        stream_scales = [s for s in stream_scales
+                                         if (system, model, s, variable) in signed]
                         if not stream_scales:
                             continue
                         try:
@@ -234,6 +277,7 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                         time.perf_counter() - t0)
                                     results[cal.name].append(summary.expand_dims(period=[key]))
                                     del maps
+                                    progress.step(f"{model} {key} {cal.name}")
                                 del ens
                                 gc.collect()
                             folder = (out_root / f"{system}_{model}" / scale / variable)
@@ -265,7 +309,7 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                          scale, variable, len(results), folder)
                             # --- scores des produits calibrés : même arbre qu'en P2,
                             # avec un niveau <méthode> de plus
-                            mask = ref.notnull()
+                            mask = obs.notnull().any(["year", "period"])
                             scale_periods = [p for p in periods if p.scale == scale]
                             lead_of = {p.key: p.month_offset for p in scale_periods}
                             for (pname, mname), parts in by_product.items():
@@ -290,7 +334,7 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                                      f"{pname}/{mname}", ctx)
                                 rows = product_summary_rows(merged, mask, system, model,
                                                             variable, scale, pname, lead_of,
-                                                            stream)
+                                                            stream, dry)
                                 for row in rows:
                                     row["method"] = mname
                                 summary_rows_all += rows
@@ -323,16 +367,22 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                                          model, variable, scale,
                                                          f"{pname}/{mname}", ctx)
                                     for key in [str(k) for k in ds["period"].values]:
+                                        cells = dry.in_season(mask, variable, scale, key)
                                         row = compare_maps(ds[metric].sel(period=key),
                                                            ref_ds[metric].sel(period=key),
-                                                           metric, mask, method=mname,
+                                                           metric, cells, method=mname,
                                                            product=pname, period=key)
                                         row.update({"system": system, "model": model,
                                                     "variable": variable, "scale": scale,
                                                     "stream": stream,
+                                                    "dry_mask": dry.convention(variable),
                                                     "deciding": metric == deciding,
                                                     "label_fr": labels[key][1]})
                                         comparison_rows.append(row)
+                            if signed[(system, model, scale, variable)]:
+                                record(cfg, block_name("calibrated", system, model, scale,
+                                                       variable),
+                                       signed[(system, model, scale, variable)], ctx.run_id)
                             ctx.log.info("  temps par méthode (s) : %s",
                                          ", ".join(f"{k} {v:.0f}" for k, v in
                                                    sorted(timings.items(), key=lambda kv: -kv[1])))
@@ -341,9 +391,26 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                         del hind, obs
                         gc.collect()
 
+        if reused:
+            kept = tables_from_netcdf(cfg, ctx, dry, blocks=reused)
+            summary_rows_all += kept[0]
+            comparison_rows += kept[1]
+        ctx.record_parameter("reused_blocks", sorted("/".join(b) for b in reused))
         _write_calibrated_outputs(cfg, ctx, skill_root, summary_rows_all, comparison_rows,
                                   min_improved)
     return ctx
+
+
+def _signatures_of(signatures, system, model, variable, scale, stream, periods, metrics,
+                   families) -> dict:
+    """Signatures of a calibrated block; empty (never reusable) outside C3S or without data."""
+    if system != "c3s":
+        return {}
+    try:
+        return signatures.model("calibrated", model, variable, scale, stream, periods, metrics,
+                                families)
+    except (FileNotFoundError, KeyError):
+        return {}
 
 
 #: key of a row of the calibrated summary / of the comparison table
@@ -402,13 +469,88 @@ def write_calibration_register(cfg, ctx, comparison: pd.DataFrame,
     return register
 
 
-def _open_metric_files(folder: Path) -> xr.Dataset | None:
-    """The score maps of one method (``<metric>.nc``, gains excluded), as one dataset."""
-    files = [f for f in sorted(folder.glob("*.nc")) if not f.name.startswith("gain_")]
-    if not files:
-        return None
-    maps = xr.merge([open_cf(f) for f in files], combine_attrs="override").load()
-    return maps.drop_vars([v for v in ("time_bnds",) if v in maps.variables])
+def tables_from_netcdf(cfg, ctx, dry: DryMasks, models=None, variables=None, scales=None,
+                       blocks=None) -> tuple[list, list]:
+    """
+    Rows of the summary and of the comparison, read back from the score netCDFs.
+
+    ``blocks`` restricts the reading to some ``(system, model, scale, variable)``
+    (the ones a run reuses); otherwise ``models``, ``variables`` and ``scales``
+    filter the tree.
+    """
+    skill_root = skill_dir(cfg, "calibrated")
+    shapefile = cfg.raw["paths"]["shapefile"]
+    lead_of = {p.key: p.month_offset
+               for p in cfg.periods_for(10_000, tuple(cfg.scales), selection="all")}
+    summary_rows, comparison_rows = [], []
+    masks: dict = {}
+    folders = []
+    for product_dir in sorted((skill_root / "netcdf").glob("*/*/*/*")):
+        system, model = product_dir.parent.parent.parent.name.split("_", 1)
+        scale, variable, pname = (product_dir.parent.parent.name,
+                                  product_dir.parent.name, product_dir.name)
+        if (models and system != "mme" and model not in models) \
+                or (variables and variable not in variables) \
+                or (scales and scale not in scales):
+            continue
+        if blocks is not None and (system, model, scale, variable) not in blocks:
+            continue
+        folders.append((product_dir, system, model, scale, variable, pname))
+    progress = ctx.progress(len(folders), "synthèse calibrée")
+    for product_dir, system, model, scale, variable, pname in folders:
+        progress.step(f"{system} {model} {scale} {pname}")
+        scored = {}
+        for method_dir in sorted(p for p in product_dir.iterdir() if p.is_dir()):
+            maps = open_metric_files(method_dir)
+            if maps is not None:
+                scored[method_dir.name] = maps
+        if not scored:
+            continue
+        if "raw" not in scored and system != "mme":
+            ctx.warn(f"{product_dir} : pas de référence brute, produit ignoré")
+            continue
+        grid = next(iter(scored.values()))
+        first = grid[[v for v in grid.data_vars if v != "n_years"][0]]
+        first = first.isel(period=0, drop=True)
+        if "category" in first.dims:
+            first = first.isel(category=0, drop=True)
+        gkey = (first.sizes["latitude"], first.sizes["longitude"])
+        if gkey not in masks:
+            masks[gkey] = mask_like(shapefile, first)
+        mask = masks[gkey]
+        label = product_label(cfg, variable, scale, pname)
+        for mname, maps in scored.items():
+            stream = maps.attrs.get("stream", "daily")
+            rows = product_summary_rows(maps, mask, system, model, variable, scale,
+                                        pname, lead_of, stream, dry)
+            for row in rows:
+                row["method"] = mname
+                row["product_label"] = label
+                if system == "mme":
+                    row.update(mme_columns(maps))
+            summary_rows += rows
+            if mname == "raw" or system == "mme":
+                continue
+            ref_ds = scored["raw"]
+            deciding = maps.attrs.get("deciding", "")
+            common = [v for v in maps.data_vars
+                      if v in ref_ds and v not in ("n_years", "base_rate")
+                      and "category" not in maps[v].dims]
+            for metric in common:
+                for key in [str(k) for k in maps["period"].values]:
+                    if key not in [str(k) for k in ref_ds["period"].values]:
+                        continue
+                    row = compare_maps(maps[metric].sel(period=key),
+                                       ref_ds[metric].sel(period=key), metric,
+                                       dry.in_season(mask, variable, scale, key),
+                                       method=mname, product=pname, period=key)
+                    row.update({"system": system, "model": model, "variable": variable,
+                                "scale": scale, "stream": stream,
+                                "dry_mask": dry.convention(variable),
+                                "deciding": metric == deciding,
+                                "label_fr": str(maps["label_fr"].sel(period=key).values)})
+                    comparison_rows.append(row)
+    return summary_rows, comparison_rows
 
 
 def rebuild_tables(config: str, models=None, variables=None, scales=None,
@@ -422,79 +564,22 @@ def rebuild_tables(config: str, models=None, variables=None, scales=None,
     the CEEAC mask. A run interrupted after some models, or a register damaged
     by a partial run, is therefore repaired in minutes, without fitting a single
     method again. The comparison uses exactly the functions of the run
-    (:func:`compare_maps`, :func:`product_summary_rows`).
+    (:func:`compare_maps`, :func:`product_summary_rows`), on the cells in season
+    (D53). The rows of the multi-model are refreshed too; they enter the summary,
+    never the comparison nor the register.
 
     ``write=False`` computes the tables without touching the files of the cycle
     (used to check the rebuild against a table written by a run).
     """
-    from eccas_s2s.core.geo import mask_like
-
     cfg = load_cycle(config)
     skill_root = skill_dir(cfg, "calibrated")
-    shapefile = cfg.raw["paths"]["shapefile"]
-    lead_of = {p.key: p.month_offset
-               for p in cfg.periods_for(10_000, tuple(cfg.scales), selection="all")}
     with RunContext(cfg, step="calibrate_rebuild_tables") as ctx:
         ctx.record_parameter("models", list(models) if models else None)
         ctx.record_parameter("write", write)
-        summary_rows, comparison_rows = [], []
-        masks: dict = {}
-        for product_dir in sorted((skill_root / "netcdf").glob("*/*/*/*")):
-            system, model = product_dir.parent.parent.parent.name.split("_", 1)
-            scale, variable, pname = (product_dir.parent.parent.name,
-                                      product_dir.parent.name, product_dir.name)
-            if system == "mme" or (models and model not in models) \
-                    or (variables and variable not in variables) \
-                    or (scales and scale not in scales):
-                continue
-            scored = {}
-            for method_dir in sorted(p for p in product_dir.iterdir() if p.is_dir()):
-                maps = _open_metric_files(method_dir)
-                if maps is not None:
-                    scored[method_dir.name] = maps
-            if "raw" not in scored:
-                ctx.warn(f"{product_dir} : pas de référence brute, produit ignoré")
-                continue
-            grid = scored["raw"]
-            first = grid[[v for v in grid.data_vars if v != "n_years"][0]]
-            first = first.isel(period=0, drop=True)
-            if "category" in first.dims:
-                first = first.isel(category=0, drop=True)
-            gkey = (first.sizes["latitude"], first.sizes["longitude"])
-            if gkey not in masks:
-                masks[gkey] = mask_like(shapefile, first)
-            mask = masks[gkey]
-            label = _product_label(cfg, variable, scale, pname)
-            for mname, maps in scored.items():
-                stream = maps.attrs.get("stream", "daily")
-                rows = product_summary_rows(maps, mask, system, model, variable, scale,
-                                            pname, lead_of, stream)
-                for row in rows:
-                    row["method"] = mname
-                    row["product_label"] = label
-                summary_rows += rows
-                if mname == "raw":
-                    continue
-                ref_ds = scored["raw"]
-                deciding = maps.attrs.get("deciding", "")
-                common = [v for v in maps.data_vars
-                          if v in ref_ds and v not in ("n_years", "base_rate")
-                          and "category" not in maps[v].dims]
-                for metric in common:
-                    for key in [str(k) for k in maps["period"].values]:
-                        if key not in [str(k) for k in ref_ds["period"].values]:
-                            continue
-                        row = compare_maps(maps[metric].sel(period=key),
-                                           ref_ds[metric].sel(period=key),
-                                           metric, mask, method=mname, product=pname,
-                                           period=key)
-                        row.update({"system": system, "model": model, "variable": variable,
-                                    "scale": scale, "stream": stream,
-                                    "deciding": metric == deciding,
-                                    "label_fr": str(maps["label_fr"].sel(period=key).values)})
-                        comparison_rows.append(row)
-            ctx.log.info("%s %s %s %s %s : %d méthode(s)", system, model, scale, variable,
-                         pname, len(scored))
+        dry = DryMasks(cfg)
+        ctx.record_parameter("dry_mask", dry.convention())
+        summary_rows, comparison_rows = tables_from_netcdf(cfg, ctx, dry, models, variables,
+                                                           scales)
         ctx.record_parameter("n_summary_rows", len(summary_rows))
         ctx.record_parameter("n_comparison_rows", len(comparison_rows))
         ctx.rebuilt = (pd.DataFrame(summary_rows), pd.DataFrame(comparison_rows))
@@ -502,16 +587,6 @@ def rebuild_tables(config: str, models=None, variables=None, scales=None,
             _write_calibrated_outputs(cfg, ctx, skill_root, summary_rows, comparison_rows,
                                       min_improved)
     return ctx
-
-
-def _product_label(cfg, variable: str, scale: str, product: str) -> str:
-    """Label of a product in the catalogue (the netCDF attribute is overwritten by CF)."""
-    from eccas_s2s.products.catalogue import catalogue
-
-    for item in catalogue(variable, scale, cfg.thresholds.get(variable, {})):
-        if item.name == product:
-            return item.label or product
-    return product
 
 
 def main(argv=None):
@@ -532,6 +607,8 @@ def main(argv=None):
     ap.add_argument("--rebuild-tables", action="store_true",
                     help="reconstruire synthèse, comparaison et registre depuis les netCDF "
                          "déjà écrits, sans recalculer la calibration")
+    ap.add_argument("--recompute", action="store_true",
+                    help="recalculer même si les scores de ce mois d'initialisation existent")
     add_period_arguments(ap)
     args = ap.parse_args(argv)
     if args.rebuild_tables:
@@ -541,7 +618,7 @@ def main(argv=None):
     run(args.config, args.systems, args.variables, args.models, args.scales, args.families,
         selection=selected_periods(args),
         metrics=args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics),
-        min_improved=args.min_improved)
+        min_improved=args.min_improved, reuse=not args.recompute)
 
 
 if __name__ == "__main__":

@@ -50,11 +50,16 @@ from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
 from eccas_s2s.products.catalogue import FAMILY_LABEL, families
 from eccas_s2s.products.forecast import combine
 from eccas_s2s.operations.calibrate_hindcast import (calibrators_for, model_on_grid,
-                                                     observation_on_grid)
+                                                     observation_on_grid, tables_from_netcdf)
+from eccas_s2s.operations.dry_season import DryMasks
+from eccas_s2s.operations.hindcast_scores import (Signatures, block_name, find, forget, record,
+                                                  reuse_or_none)
 from eccas_s2s.operations.multimodel import SCHEMES, weights_from_skill
 from eccas_s2s.operations.skill_raw import (_load_hindcast, hindcast_streams, horizon_days,
-                                            prepare_pairs, product_summary_rows, score_paths,
-                                            skill_dir, write_product_netcdf)
+                                            prepare_pairs, product_summary_rows,
+                                            rows_from_netcdf, score_paths, skill_dir,
+                                            write_product_netcdf)
+from eccas_s2s.products.masks import dry_mask_settings
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.registry import recommended_methods
 from eccas_s2s.settings import load_cycle
@@ -74,6 +79,12 @@ MME_METHOD = "recommended"
 #: chain, and three reliability curves of the same data would compare fits, not
 #: forecasts
 DIAGRAM_SCHEME = "equal"
+#: model level of the block the weighting schemes form together (hindcast_scores)
+ALL_SCHEMES = "all"
+
+
+KIND_FR = {"raw": "brut", "calibrated": "calibré"}
+SCALE_FR = {"decade": "décades", "month": "mois", "season": "saisons"}
 
 
 def _summary_path(cfg, kind: str) -> Path:
@@ -220,7 +231,7 @@ def _model_fields(cfg, ctx, kind: str, model: str, data, obs_period, octx, varia
 # ---------------------------------------------------------------------- run
 def _one_scale(cfg, ctx, variable: str, scale: str, kind: str, models, schemes, selection,
                metrics: str, diagrams: bool, n_boot: int, max_pixels: int,
-               diagram_scheme: str) -> list[dict]:
+               diagram_scheme: str, dry: DryMasks) -> list[dict]:
     """One scale, every period: the models are combined, scored, mapped and diagrammed."""
     out = skill_dir(cfg, kind)
     periods = cfg.periods_for(max(horizon_days(cfg, SYSTEM, m) for m in models),
@@ -247,8 +258,14 @@ def _one_scale(cfg, ctx, variable: str, scale: str, kind: str, models, schemes, 
     rows: list[dict] = []
     by_product: dict = {}
     n_figures = 0
+    n_families = len(families(variable, scale, thresholds)) if diagrams else 0
+    per_period = len(data) + n_families
+    progress = ctx.progress(len(periods) * per_period,
+                            f"multi-modèle {KIND_FR[kind]} {SCALE_FR.get(scale, scale)}",
+                            warmup=per_period)
     for period in periods:
         key = period.key
+        season = dry.in_season(mask, variable, scale, key)
         ref = obs.sel(period=key, drop=True)
         octx = ObservationContext(ref, variable, scale, thresholds, mask, "year")
         fields, members, methods = {}, {}, {}
@@ -260,6 +277,7 @@ def _one_scale(cfg, ctx, variable: str, scale: str, kind: str, models, schemes, 
             for name, method in used_methods.items():
                 methods[(model, name)] = method
             gc.collect()
+            progress.step(f"{labels[key][0]} : {model}")
         if not fields:
             continue
 
@@ -276,11 +294,11 @@ def _one_scale(cfg, ctx, variable: str, scale: str, kind: str, models, schemes, 
                 by_product.setdefault((name, scheme), []).append(
                     ds.expand_dims({"period": [key]}))
                 rows += _rows(ds, mask, variable, scale, key, name, period, labels, scheme,
-                              stream, total, len(used), _methods_of(methods, name))
+                              stream, total, len(used), _methods_of(methods, name), dry)
             if diagrams and scheme == diagram_scheme:
                 n_figures += _draw_diagrams(cfg, ctx, out, variable, scale, kind, scheme,
-                                           period, combined, octx, mask, thresholds, years,
-                                           n_boot, max_pixels)
+                                           period, combined, octx, season, thresholds,
+                                           years, n_boot, max_pixels, progress)
             del combined, maps
         del fields
         gc.collect()
@@ -319,13 +337,13 @@ def _methods_of(methods: dict, product: str) -> str:
 
 def _rows(ds: xr.Dataset, mask, variable: str, scale: str, key: str, product: str, period,
           labels: dict, scheme: str, stream: str, n_members: int, n_models: int,
-          methods: str) -> list[dict]:
+          methods: str, dry: DryMasks) -> list[dict]:
     """Summary rows of one product and period, in the columns of phases P2 and P3."""
     single = ds.expand_dims({"period": [key]}).assign_coords(
         label=("period", [labels[key][0]]), label_fr=("period", [labels[key][1]]))
     single.attrs = {**ds.attrs, "n_members": n_members}
     rows = product_summary_rows(single, mask, MME_SYSTEM, scheme, variable, scale, product,
-                                {key: period.month_offset}, stream)
+                                {key: period.month_offset}, stream, dry)
     for row in rows:
         row.update({"n_models": n_models, "method": MME_METHOD, "methods": methods})
     return rows
@@ -333,12 +351,18 @@ def _rows(ds: xr.Dataset, mask, variable: str, scale: str, key: str, product: st
 
 def _draw_diagrams(cfg, ctx, out: Path, variable: str, scale: str, kind: str, scheme: str,
                    period, combined: dict, octx, mask, thresholds: dict, years,
-                   n_boot: int, max_pixels: int) -> int:
-    """Reliability and ROC of the combination, family by family, as in phase P2."""
-    from eccas_s2s.operations.skill_diagrams import KIND_LABEL, VARIABLE_LABEL
+                   n_boot: int, max_pixels: int, progress) -> int:
+    """
+    Reliability and ROC of the combination, family by family, as in phase P2.
 
+    ``mask`` is the one of the period: the CEEAC without its dry cells (D53). The
+    pooled pairs are kept, compressed, one file per period: they are what lets
+    another year of the same initialisation month redraw its diagrams without
+    computing the hindcast again.
+    """
     drawn = 0
     for family, products in families(variable, scale, thresholds).items():
+        progress.step(f"{period.label(cfg.init_date.year)} : diagrammes {family}")
         series = []
         for product in products:
             if product.name not in combined:
@@ -360,24 +384,109 @@ def _draw_diagrams(cfg, ctx, out: Path, variable: str, scale: str, kind: str, sc
             ctx.warn(f"mme {kind} {variable} {scale} {family} {period.key} : "
                      "aucune paire exploitable")
             continue
-        branch = family if kind == "raw" else f"{family}/{MME_METHOD}"
-        zdir = score_paths(out / "diagrams", MME_SYSTEM, scheme, variable, scale, branch)
-        label = (f"Multi-modèle ({scheme}) — {VARIABLE_LABEL.get(variable, variable)}"
-                 f" — Init : {cfg.init_date.date()} | "
-                 f"Hindcast Period : {min(years)}-{max(years)}")
-        try:
-            figures = run_zone_diagrams(frame, zdir, label, n_boot=n_boot,
-                                        kind=KIND_LABEL.get(kind, kind),
-                                        family=FAMILY_LABEL.get(family, family))
-        except RNotAvailable as exc:
-            ctx.warn(f"diagrammes mme {kind} {variable} {scale} {family} : {exc}")
+        zdir = _diagram_dir(out, variable, scale, kind, scheme, family)
+        n = _family_diagram(cfg, ctx, frame, zdir, variable, scale, kind, scheme, family,
+                            period, years, n_boot)
+        if n is None:
             return drawn
-        drawn += len(figures)
-        for f in figures:
-            ctx.record_output(f, role="skill_diagram", system=MME_SYSTEM, model=scheme,
-                              variable=variable, scale=scale, family=family,
-                              period=period.key)
+        drawn += n
     return drawn
+
+
+def _diagram_dir(out: Path, variable: str, scale: str, kind: str, scheme: str,
+                 family: str) -> Path:
+    branch = family if kind == "raw" else f"{family}/{MME_METHOD}"
+    return score_paths(out / "diagrams", MME_SYSTEM, scheme, variable, scale, branch)
+
+
+def _family_diagram(cfg, ctx, frame: pd.DataFrame, zdir: Path, variable: str, scale: str,
+                    kind: str, scheme: str, family: str, period, years, n_boot: int):
+    """Draw the two diagrams of one family and period; ``None`` when R cannot be used."""
+    from eccas_s2s.operations.skill_diagrams import KIND_LABEL, VARIABLE_LABEL
+
+    label = (f"Multi-modèle ({scheme}) — {VARIABLE_LABEL.get(variable, variable)}"
+             f" — Init : {cfg.init_date.date()} | "
+             f"Hindcast Period : {min(years)}-{max(years)}")
+    try:
+        run_zone_diagrams(frame, zdir, label, n_boot=n_boot, kind=KIND_LABEL.get(kind, kind),
+                          family=FAMILY_LABEL.get(family, family))
+    except RNotAvailable as exc:
+        ctx.warn(f"diagrammes mme {kind} {variable} {scale} {family} : {exc}")
+        return None
+    frame.to_csv(zdir / f"pairs_{period.key}.csv.gz", index=False, float_format="%.6g")
+    # the folder also holds the figures of the other periods: only this one is new
+    figures = sorted(zdir.glob(f"*/{period.key}.png"))
+    for f in figures:
+        ctx.record_output(f, role="skill_diagram", system=MME_SYSTEM, model=scheme,
+                          variable=variable, scale=scale, family=family, period=period.key)
+    return len(figures)
+
+
+# ---------------------------------------------------------------------- reuse
+def _signatures_of(cfg, signatures: Signatures, variable: str, scale: str, kind: str, models,
+                   schemes, periods, metrics) -> dict:
+    """``{period: signature}`` of the multi-model — empty when some data are missing."""
+    streams = {}
+    for model in models:
+        groups = hindcast_streams(cfg, SYSTEM, model, variable, [scale])
+        stream = next((s for s, sc in groups.items() if scale in sc), None)
+        if stream is not None:
+            streams[model] = stream
+    methods = {(m, p): method for (m, v, s, p), method in _recommended(cfg).items()
+               if v == variable and s == scale and m in streams} if kind == "calibrated" else {}
+    summary = _read_summary(cfg, kind)
+    weights = ({p.key: weights_from_skill(summary, list(streams), variable, scale, "terciles",
+                                          p.key)[0] for p in periods}
+               if "skill" in schemes else {})
+    try:
+        return signatures.multimodel(kind, streams, variable, scale, periods, metrics, schemes,
+                                     methods, weights,
+                                     dry_mask_settings(cfg.thresholds)
+                                     if variable == "precip" else {})
+    except (FileNotFoundError, KeyError):
+        return {}
+
+
+def _reused_rows(cfg, ctx, variable: str, scale: str, kind: str, schemes, wanted: dict,
+                 periods, diagrams: bool, n_boot: int, diagram_scheme: str, dry: DryMasks):
+    """
+    Summary rows of a multi-model whose scores already exist, or ``None``: compute.
+
+    The diagrams count: when they are asked for and no pooled pairs were kept with
+    the scores (a run made without diagrams), nothing is reused.
+    """
+    block = block_name(kind, MME_SYSTEM, ALL_SCHEMES, scale, variable)
+    source = find(cfg, block, wanted)
+    if source and diagrams:
+        base = cfg.output_root / "skill" / source / kind
+        pairs = {(family, p.key): _diagram_dir(base, variable, scale, kind, diagram_scheme,
+                                               family) / f"pairs_{p.key}.csv.gz"
+                 for family in families(variable, scale, cfg.thresholds.get(variable, {}))
+                 for p in periods if p.key in wanted}
+        if not any(f.exists() for f in pairs.values()):
+            ctx.log.info("%s : scores présents mais diagrammes absents, calcul obligatoire",
+                         block)
+            return None
+    if reuse_or_none(cfg, block, wanted, ctx, source) is None:
+        return None
+    if diagrams and source != cfg.cycle_id:
+        by_key = {p.key: p for p in periods}
+        progress = ctx.progress(len(pairs), "diagrammes repris")
+        for (family, key), path in pairs.items():
+            progress.step(f"{family} {key}")
+            if not path.exists():          # no usable pair for this family and period
+                continue
+            frame = pd.read_csv(path)
+            frame["period_label"] = by_key[key].label_fr(cfg.init_date.year)
+            _family_diagram(cfg, ctx, frame,
+                            _diagram_dir(skill_dir(cfg, kind), variable, scale, kind,
+                                         diagram_scheme, family), variable, scale, kind,
+                            diagram_scheme, family, by_key[key],
+                            sorted(frame["year"].unique()), n_boot)
+    blocks = {(MME_SYSTEM, scheme, scale, variable) for scheme in schemes}
+    if kind == "raw":
+        return rows_from_netcdf(cfg, ctx, skill_dir(cfg, kind), dry, blocks)
+    return tables_from_netcdf(cfg, ctx, dry, blocks=blocks)[0]
 
 
 def _merge_rows(cfg, ctx, kind: str, rows: list[dict]) -> None:
@@ -410,7 +519,15 @@ def _merge_rows(cfg, ctx, kind: str, rows: list[dict]) -> None:
 def run(config: str, variables=("precip",), scales=("month", "season"),
         kinds=("raw", "calibrated"), models=None, schemes=SCHEMES, selection=None,
         metrics: str = "deciding", n_boot: int = N_BOOT, max_pixels: int = MAX_PIXELS,
-        diagrams: bool = True, diagram_scheme: str = DIAGRAM_SCHEME) -> RunContext:
+        diagrams: bool = True, diagram_scheme: str = DIAGRAM_SCHEME,
+        reuse: bool = True) -> RunContext:
+    """
+    Verify the multi-model over the hindcast, or reuse its scores when they exist.
+
+    ``reuse`` applies the rule of :mod:`eccas_s2s.operations.hindcast_scores`;
+    the methods of the register, the skill weights and the dry mask are part of
+    what must be identical. ``reuse=False`` computes everything again.
+    """
     cfg = load_cycle(config)
     selected = [m for m in cfg.c3s_models if models is None or m in models]
     schemes = [s for s in schemes if s in SCHEMES]
@@ -425,13 +542,33 @@ def run(config: str, variables=("precip",), scales=("month", "season"),
         ctx.record_parameter("metrics", metrics)
         ctx.record_parameter("cross_validation", cfg.cv_scheme)
 
+        dry = DryMasks(cfg)
+        ctx.record_parameter("dry_mask", dry.convention())
+        ctx.record_parameter("reuse", reuse)
+        signatures = Signatures(cfg)
         for kind in kinds:
             rows: list[dict] = []
             for variable in variables:
                 for scale in scales:
-                    rows += _one_scale(cfg, ctx, variable, scale, kind, selected, schemes,
-                                       selection, metrics, diagrams, n_boot, max_pixels,
-                                       diagram_scheme)
+                    periods = cfg.periods_for(max(horizon_days(cfg, SYSTEM, m)
+                                                  for m in selected), (scale,),
+                                              selection=selection)
+                    wanted = _signatures_of(cfg, signatures, variable, scale, kind, selected,
+                                            schemes, periods, metrics) if periods else {}
+                    if reuse and wanted:
+                        kept = _reused_rows(cfg, ctx, variable, scale, kind, schemes, wanted,
+                                            periods, diagrams, n_boot, diagram_scheme, dry)
+                        if kept is not None:
+                            rows += kept
+                            continue
+                    block = block_name(kind, MME_SYSTEM, ALL_SCHEMES, scale, variable)
+                    forget(cfg, block)
+                    new = _one_scale(cfg, ctx, variable, scale, kind, selected, schemes,
+                                     selection, metrics, diagrams, n_boot, max_pixels,
+                                     diagram_scheme, dry)
+                    if new and wanted:
+                        record(cfg, block, wanted, ctx.run_id)
+                    rows += new
             _merge_rows(cfg, ctx, kind, rows)
     return ctx
 
@@ -454,12 +591,15 @@ def main(argv=None):
     ap.add_argument("--max-pixels", type=int, default=MAX_PIXELS)
     ap.add_argument("--no-diagrams", action="store_true",
                     help="ne pas tracer les diagrammes de fiabilité et ROC")
+    ap.add_argument("--recompute", action="store_true",
+                    help="recalculer même si les scores de ce mois d'initialisation existent")
     add_period_arguments(ap)
     args = ap.parse_args(argv)
     run(args.config, args.variables, args.scales, args.kinds, args.models, args.schemes,
         selection=selected_periods(args),
         metrics=args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics),
-        n_boot=args.n_boot, max_pixels=args.max_pixels, diagrams=not args.no_diagrams)
+        n_boot=args.n_boot, max_pixels=args.max_pixels, diagrams=not args.no_diagrams,
+        reuse=not args.recompute)
 
 
 if __name__ == "__main__":

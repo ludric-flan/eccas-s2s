@@ -18,10 +18,16 @@ configuration (``thresholds.yaml``, ``precip.dry_mask``), and applied
 * to the products of the multi-model (:mod:`eccas_s2s.operations.multimodel`),
 * to the skill maps (:mod:`eccas_s2s.operations.plot_skill_raw`), where the dry
   cells are hatched — grey already means a negative score there,
-* to the medians of the scores (:func:`medians_outside_dry_mask`).
+* to **everything that summarises a score over the CEEAC** (decision D53,
+  08/12/2026): the summary tables, the raw/calibrated comparison, hence the
+  registers and the recommended methods, the skill weights of the multi-model,
+  and the pooled reliability and ROC diagrams (:meth:`DryMasks.in_season`). A
+  method is chosen on the cells that are in season, and on no other.
 
 The score netCDF files themselves are **not** masked: they keep every cell, so
-that the mask can be changed without recomputing hours of LOYO verification.
+that the mask can be changed without recomputing hours of LOYO verification —
+the tables are rebuilt from them in minutes. The calibration is fitted cell by
+cell, so a dry cell never influences its neighbours.
 Only rainfall is masked; a temperature score has no dry season.
 """
 from __future__ import annotations
@@ -30,9 +36,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from eccas_s2s.obs.climatology import obs_period_totals
+from eccas_s2s.obs.climatology import AGGREGATION, OBS_VARIABLE, obs_period_totals
 from eccas_s2s.operations import obs_chirps, obs_era5
-from eccas_s2s.operations.skill_raw import AGGREGATION, OBS_VARIABLE, score_paths, skill_dir
 from eccas_s2s.products.masks import dry_mask, dry_mask_settings
 
 #: variables a dry mask applies to
@@ -122,12 +127,17 @@ class DryMasks:
     def __init__(self, cfg, method: str | None = None):
         self.cfg, self.method = cfg, method
         self._cache: dict = {}
+        self._on_grid: dict = {}
 
     def of(self, field: xr.DataArray, variable: str, scale: str,
            period: str) -> xr.DataArray | None:
         """Dry mask of one period on the grid of ``field`` (None when nothing applies)."""
         if variable not in MASKED_VARIABLES:
             return None
+        lat, lon = field["latitude"].values, field["longitude"].values
+        grid = (variable, scale, period, len(lat), len(lon), float(lat[0]), float(lon[0]))
+        if grid in self._on_grid:          # a table asks for the same mask thousands of times
+            return self._on_grid[grid]
         key = (variable, scale, resolution_of(field))
         if key not in self._cache:
             self._cache[key] = period_dry_masks(self.cfg, variable, scale, key[2], self.method)
@@ -137,7 +147,29 @@ class DryMasks:
         mask = masks.sel(period=period, drop=True)
         mask = mask.reindex(latitude=field["latitude"], longitude=field["longitude"],
                             method="nearest", tolerance=1e-3)
-        return mask.fillna(False).astype(bool)
+        self._on_grid[grid] = mask.fillna(False).astype(bool)
+        return self._on_grid[grid]
+
+    def in_season(self, ceeac: xr.DataArray, variable: str, scale: str,
+                  period: str) -> xr.DataArray:
+        """
+        Cells a score of this period is summarised on: the CEEAC minus its dry cells.
+
+        A rainfall period whose mask cannot be built is refused rather than
+        silently summarised over the whole domain.
+        """
+        if variable not in MASKED_VARIABLES:
+            return ceeac
+        dry = self.of(ceeac, variable, scale, period)
+        if dry is None:
+            raise ValueError(f"masque sec introuvable pour {variable} {scale} {period}")
+        return ceeac & ~dry
+
+    def convention(self, variable: str = "precip") -> str:
+        """Convention in force for a variable (``iri``, ``relative``, ``absolute``, ``none``)."""
+        if variable not in MASKED_VARIABLES:
+            return "none"
+        return dry_mask_settings(self.cfg.thresholds, method=self.method)["method"]
 
 
 def medians_outside_dry_mask(cfg, kind: str, variable: str = "precip", product: str = "terciles",
@@ -151,11 +183,12 @@ def medians_outside_dry_mask(cfg, kind: str, variable: str = "precip", product: 
     cycle) and the multi-model with its own level, ``recommended``.
 
     Columns: ``kind, system, model, method, scale, period, label, metric,
-    median_ceeac`` (every cell of the mask, as in the summaries),
-    ``median`` (outside the dry mask — the figure to quote), ``n_cells``,
-    ``n_dry``.
+    median_ceeac`` (every cell of the mask, for information),
+    ``median`` (outside the dry mask — the figure to quote, and the one of the
+    summary tables), ``n_cells``, ``n_dry``.
     """
     from eccas_s2s.io.netcdf import open_cf
+    from eccas_s2s.operations.skill_raw import score_paths, skill_dir
     from eccas_s2s.registry import recommended_methods
 
     root = skill_dir(cfg, kind) / "netcdf"

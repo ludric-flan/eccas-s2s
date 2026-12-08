@@ -155,6 +155,7 @@ def run(config: str, variables=("precip",), scales=None, models=None, kinds=("ra
                 if not periods:
                     continue
                 for kind in kinds:
+                    progress = ctx.progress(len(periods), f"produits {kind} {variable} {scale}")
                     resolution = "1p0" if kind == "raw" else "0p25"
                     normal = observed_normal(cfg, variable, scale, periods, resolution)
                     mask = mask_like(cfg.raw["paths"]["shapefile"],
@@ -167,6 +168,7 @@ def run(config: str, variables=("precip",), scales=None, models=None, kinds=("ra
                                             summaries.get(kind), schemes, dry_method,
                                             annual=annual)
                         gc.collect()
+                        progress.step(period.label(cfg.init_date.year))
 
         if rows:
             table = pd.DataFrame(rows)

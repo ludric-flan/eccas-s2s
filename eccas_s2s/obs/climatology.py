@@ -25,6 +25,12 @@ import xarray as xr
 
 from eccas_s2s.core.periods import Period, _shift_month
 
+#: how the observation of each variable is aggregated over a period.
+AGGREGATION = {"precip": "sum", "t2m": "mean", "tmax": "mean", "tmin": "mean"}
+#: model variable -> name of the same variable in the observation archives
+#: (the ERA5 archive calls the mean temperature "tmean").
+OBS_VARIABLE = {"precip": "precip", "t2m": "tmean", "tmax": "tmax", "tmin": "tmin"}
+
 
 def calendar_keys() -> list[str]:
     """The 60 calendar periods: 36 dekads, 12 months, 12 three-month seasons."""

@@ -156,7 +156,9 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
         if not folders:
             raise FileNotFoundError(f"aucun score dans {root / 'netcdf'} "
                                     "(lancer d'abord run_skill_raw.py)")
+        progress = ctx.progress(len(folders), f"cartes de skill {kind} (dossiers)")
         for folder in folders:
+            progress.step()
             method = ""
             if tree == "calibrated":
                 method, folder_product = folder.name, folder.parent
@@ -224,7 +226,8 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
                                           variable=variable, scale=scale, product=product,
                                           metric=metric, period=key)
                 ctx.log.info("%s %s %s %s %s/%s : %d carte(s)", system, model, variable, scale,
-                             product, metric, da.sizes["period"] * len(cats))
+                             product, metric, da.sizes["period"] * len(cats),
+                             extra={"detail": "file"})
         ctx.log.info("%d figure(s) écrite(s) dans %s", len(ctx.outputs), root / "figures")
     return ctx
 

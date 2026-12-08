@@ -101,11 +101,16 @@ bin_ci <- function(prob, event, year, tab) {
 # --------------------------------------------------------------------- ROC
 roc_points <- function(prob, event) {
   # empirical ROC: every distinct probability is a decision threshold, the
-  # first one (Inf) giving the origin "never forecast the event".
-  thr <- c(Inf, sort(unique(prob), decreasing = TRUE))
-  hr <- sapply(thr, function(t) mean(prob[event == 1] >= t))
-  far <- sapply(thr, function(t) mean(prob[event == 0] >= t))
-  data.frame(threshold = thr, HR = hr, FAR = far)
+  # first one (Inf) giving the origin "never forecast the event". One sort and
+  # two running sums instead of one pass over the sample per threshold: the
+  # probabilities of a calibrated product are nearly all distinct, and the
+  # bootstrap calls this function 300 times per class.
+  o <- order(prob, decreasing = TRUE)
+  p <- prob[o]; e <- event[o]
+  last <- c(which(diff(p) != 0), length(p))      # last pair of each tie
+  hr <- cumsum(e == 1)[last] / sum(e == 1)
+  far <- cumsum(e == 0)[last] / sum(e == 0)
+  data.frame(threshold = c(Inf, p[last]), HR = c(0, hr), FAR = c(0, far))
 }
 
 # Mann-Whitney form of the area under the ROC curve, identical to the A of

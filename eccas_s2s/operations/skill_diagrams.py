@@ -41,6 +41,7 @@ from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
 from eccas_s2s.products.catalogue import FAMILY_LABEL, families
 from eccas_s2s.validate.pooled import family_frame, family_series
 from eccas_s2s.validate.product_scores import ObservationContext
+from eccas_s2s.operations.dry_season import DryMasks
 from eccas_s2s.operations.skill_raw import (SYSTEM_SCALES, hindcast_streams,
                                             prepare_pairs, score_paths, skill_dir)
 from eccas_s2s.provenance import RunContext
@@ -121,6 +122,13 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
         ctx.record_parameter("n_boot", n_boot)
         ctx.record_parameter("max_pixels", max_pixels)
         ctx.record_parameter("scales", scales)
+        dry = DryMasks(cfg)
+        ctx.record_parameter("dry_mask", dry.convention())
+        progress = ctx.progress(
+            sum(len([m for m in (cfg.c3s_models if s == "c3s"
+                                 else cfg.raw["systems"]["nmme"]["models"])
+                     if models is None or m in models]) for s in systems) * len(list(variables)),
+            f"diagrammes {kind} (modèles)")
 
         for system in systems:
             candidates = (list(cfg.c3s_models) if system == "c3s"
@@ -193,8 +201,10 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                                                      var_thresholds, fam_mask,
                                                                      "year")
                                     series = family_series(dist, fam_ctx, family, products)
+                                    # only the cells in season are pooled (D53)
                                     frame = family_frame(
-                                        series, fam_mask, key,
+                                        series, dry.in_season(fam_mask, variable, scale, key),
+                                        key,
                                         period.label_fr(cfg.init_date.year),
                                         max_pixels=max_pixels,
                                         drop_degenerate=family == "seuils_cumul")
@@ -233,6 +243,7 @@ def run(config: str, systems=("c3s",), variables=("precip",), models=None, scale
                                          len(groups_of_family))
                         del pairs
                         gc.collect()
+                    progress.step(f"{system} {model} {variable}")
     return ctx
 
 

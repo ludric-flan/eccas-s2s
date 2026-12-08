@@ -15,6 +15,16 @@ script of the OSF chain therefore runs inside a :class:`RunContext`::
 On exit the context writes ``manifest.json`` next to ``run.log`` in
 ``<output_root>/runs/<run_id>/``. It records the status (``success`` or
 ``failed`` with the error) even when the run crashes.
+
+**What the screen shows, and what the log keeps** (08/12/2026). A notebook must
+show how far the run has got, not every file it touches: the screen carries the
+messages of the step, the operational warnings (:meth:`RunContext.warn`) and the
+progress lines (:meth:`RunContext.progress`). The list of the files read and
+written, and the technical warnings of the Python libraries (``All-NaN slice
+encountered`` on the cells outside the CEEAC, repeated 1 184 times by one
+verification), go to ``run.log`` only. A step that has nothing else to say still
+shows one file name every :data:`QUIET_SECONDS`, so a long silence always means
+something.
 """
 from __future__ import annotations
 
@@ -27,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import time
+import warnings
 from importlib import metadata
 from pathlib import Path
 
@@ -39,6 +50,67 @@ TRACKED_PACKAGES = ("numpy", "scipy", "pandas", "xarray", "dask", "cfgrib", "ecc
 
 #: files larger than this are fingerprinted from their first/last MiB only.
 FULL_HASH_LIMIT = 64 * 1024 * 1024
+
+
+#: a file name is shown on screen when nothing else was for this long
+QUIET_SECONDS = 30.0
+
+
+class _ScreenFilter(logging.Filter):
+    """Keep the file lists off the screen, except as a sign of life after a silence."""
+
+    def __init__(self):
+        super().__init__()
+        self._last = time.monotonic()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        detail = getattr(record, "detail", None)
+        now = time.monotonic()
+        if detail == "log-only" or (detail and now - self._last < QUIET_SECONDS):
+            return False
+        self._last = now
+        return True
+
+
+def _duration(seconds: float) -> str:
+    minutes = int(round(seconds / 60))
+    if minutes < 1:
+        return f"{int(round(seconds))} s"
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d}"
+
+
+class Progress:
+    """
+    Progress of a loop, one line at a time: count, share, elapsed and remaining time.
+
+    ``warmup`` is the number of steps before a remaining time is announced: the
+    first steps of a loop are rarely representative (the models are read before
+    the diagrams are drawn), and a wrong estimate is worse than none. A line is
+    written at most every ``every`` seconds, and always for the last step.
+    """
+
+    def __init__(self, log: logging.Logger, total: int, what: str, warmup: int = 1,
+                 every: float = 20.0):
+        self.log, self.total, self.what = log, max(int(total), 1), what
+        self.warmup, self.every = max(int(warmup), 1), every
+        self.done = 0
+        self._t0 = time.monotonic()
+        self._shown = float("-inf")
+
+    def step(self, item: str = "", n: int = 1) -> None:
+        self.done = min(self.done + n, self.total)
+        now = time.monotonic()
+        last = self.done >= self.total
+        if not last and now - self._shown < self.every:
+            return
+        self._shown = now
+        elapsed = now - self._t0
+        left = ""
+        if not last and self.done >= self.warmup:
+            left = f" | reste ≈ {_duration(elapsed / self.done * (self.total - self.done))}"
+        self.log.info("avancement %s : %d/%d (%d %%) | écoulé %s%s%s", self.what, self.done,
+                      self.total, 100 * self.done // self.total, _duration(elapsed), left,
+                      f" | {item}" if item else "")
 
 
 def _utcnow() -> _dt.datetime:
@@ -108,6 +180,8 @@ class RunContext:
         self.outputs: list[dict] = []
         self.parameters: dict = {}
         self.warnings: list[str] = []
+        self.python_warnings: dict[str, int] = {}
+        self._warning_catcher = None
         self.status = "running"
         self.error: str | None = None
         self._t0 = time.monotonic()
@@ -124,6 +198,8 @@ class RunContext:
         for handler in (logging.FileHandler(self.run_dir / "run.log", encoding="utf-8"),
                         logging.StreamHandler(sys.stdout)):
             handler.setFormatter(fmt)
+            if not isinstance(handler, logging.FileHandler):
+                handler.addFilter(_ScreenFilter())
             logger.addHandler(handler)
         return logger
 
@@ -131,12 +207,12 @@ class RunContext:
     def record_input(self, path, role: str, **extra) -> None:
         entry = {"role": role, **file_fingerprint(Path(path)), **extra}
         self.inputs.append(entry)
-        self.log.info("entrée [%s] %s", role, path)
+        self.log.info("entrée [%s] %s", role, path, extra={"detail": "file"})
 
     def record_output(self, path, role: str, **extra) -> None:
         entry = {"role": role, **file_fingerprint(Path(path)), **extra}
         self.outputs.append(entry)
-        self.log.info("sortie [%s] %s", role, path)
+        self.log.info("sortie [%s] %s", role, path, extra={"detail": "file"})
 
     def record_parameter(self, key: str, value) -> None:
         self.parameters[key] = value
@@ -144,6 +220,17 @@ class RunContext:
     def warn(self, message: str) -> None:
         self.warnings.append(message)
         self.log.warning(message)
+
+    def progress(self, total: int, what: str, warmup: int = 1, every: float = 20.0) -> Progress:
+        """A progress counter whose lines appear on screen and in ``run.log``."""
+        return Progress(self.log, total, what, warmup, every)
+
+    def _python_warning(self, message, category, filename, lineno, file=None, line=None) -> None:
+        """A technical warning of a library: once in ``run.log``, counted, never on screen."""
+        key = f"{category.__name__}: {message} ({Path(str(filename)).name}:{lineno})"
+        self.python_warnings[key] = self.python_warnings.get(key, 0) + 1
+        if self.python_warnings[key] == 1:
+            self.log.info("avertissement technique : %s", key, extra={"detail": "log-only"})
 
     # -------------------------------------------------------------- manifest
     def manifest(self) -> dict:
@@ -171,6 +258,7 @@ class RunContext:
             "inputs": self.inputs,
             "outputs": self.outputs,
             "warnings": self.warnings,
+            "python_warnings": self.python_warnings,
         }
 
     def write_manifest(self) -> Path:
@@ -196,9 +284,15 @@ class RunContext:
     # ------------------------------------------------------ context manager
     def __enter__(self) -> "RunContext":
         self.log.info("=== début %s | cycle %s | run %s ===", self.step, self.cfg.cycle_id, self.run_id)
+        self._warning_catcher = warnings.catch_warnings()
+        self._warning_catcher.__enter__()
+        warnings.showwarning = self._python_warning
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._warning_catcher is not None:
+            self._warning_catcher.__exit__(None, None, None)
+            self._warning_catcher = None
         if exc is None:
             self.status = "success"
         else:

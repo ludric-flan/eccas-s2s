@@ -24,6 +24,10 @@ point by grid point, there is no zone averaging any more — a map says more tha
 a zone index, and the pooled diagrams (:mod:`eccas_s2s.operations.skill_diagrams`)
 cover what a zone score used to give.
 
+The netCDF scores cover every cell of that mask; their **summary** — medians,
+positive-skill fractions, hence the registers and the skill weights — leaves out
+the cells in their dry season (D53, :mod:`eccas_s2s.operations.dry_season`).
+
 Outputs in ``<output_root>/skill/<YYYYMM>/raw/``, three trees with the same
 branches ``<system>_<model>/<scale>/<variable>/``::
 
@@ -49,9 +53,12 @@ from eccas_s2s.core.geo import fraction_above, mask_like
 from eccas_s2s.io.netcdf import open_cf, save as save_cf
 from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
-from eccas_s2s.obs.climatology import obs_period_totals
+from eccas_s2s.obs.climatology import AGGREGATION, OBS_VARIABLE, obs_period_totals
 from eccas_s2s.obs.regrid import conservative_to_degree, match_model_grid
 from eccas_s2s.operations import c3s_totals, nmme_totals, obs_chirps, obs_era5
+from eccas_s2s.operations.dry_season import DryMasks
+from eccas_s2s.operations.hindcast_scores import (Signatures, block_name, forget, record,
+                                                  reuse_or_none)
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.registry import MODELS, PRODUCTS, write_register
 from eccas_s2s.settings import load_cycle
@@ -60,11 +67,6 @@ from eccas_s2s.products.catalogue import VALUE
 from eccas_s2s.validate.pairs import build_pairs
 from eccas_s2s.validate.product_scores import ObservationContext, product_maps
 
-#: how the observation of each variable is aggregated over a period.
-AGGREGATION = {"precip": "sum", "t2m": "mean", "tmax": "mean", "tmin": "mean"}
-#: model variable -> name of the same variable in the observation archives
-#: (the ERA5 archive calls the mean temperature "tmean").
-OBS_VARIABLE = {"precip": "precip", "t2m": "tmean", "tmax": "tmax", "tmin": "tmin"}
 #: scales each system can be scored on. NMME is distributed on the NOAA/CPC
 #: server as *monthly ensemble means*: there is no daily field (hence no dekad)
 #: and no member (hence no raw probability — only a calibration, phase P3, can
@@ -280,9 +282,14 @@ def write_product_netcdf(maps: xr.Dataset, out: Path, system: str, model: str, v
 
 def product_summary_rows(maps: xr.Dataset, mask: xr.DataArray, system: str, model: str,
                          variable: str, scale: str, product: str, lead_of: dict,
-                         stream: str = "daily") -> list[dict]:
+                         stream: str = "daily", dry: DryMasks | None = None) -> list[dict]:
     """
-    One row per period and metric: median over the CEEAC mask and positive fraction.
+    One row per period and metric: median over the cells in season, positive fraction.
+
+    ``dry`` removes the dry cells of each period from the CEEAC mask (D53); the
+    row says so (``dry_mask``), with the number of cells left (``n_cells``) and
+    the share of the CEEAC set aside (``dry_fraction``). Without it the whole
+    mask is summarised.
 
     Two flags carry the meaning of each row. ``deciding`` marks the metric that
     answers "is this product usable as delivered?"; ``discrimination`` marks the
@@ -296,6 +303,8 @@ def product_summary_rows(maps: xr.Dataset, mask: xr.DataArray, system: str, mode
     discrimination = DISCRIMINATION_OF.get(maps.attrs.get("kind", ""), "")
     rows = []
     for key in [str(k) for k in maps["period"].values]:
+        cells = dry.in_season(mask, variable, scale, key) if dry is not None else mask
+        n_cells, n_all = int(cells.sum()), int(mask.sum())
         common = {"system": system, "model": model, "variable": variable, "stream": stream,
                   "scale": scale, "period": key,
                   "label": str(maps["label"].sel(period=key).values),
@@ -306,7 +315,10 @@ def product_summary_rows(maps: xr.Dataset, mask: xr.DataArray, system: str, mode
                   "kind": maps.attrs.get("kind", ""),
                   "n_years": int(maps["n_years"].sel(period=key).max()) if "n_years" in maps else None,
                   "n_members": maps.attrs.get("n_members"),
-                  "own_climatology": maps.attrs.get("own_climatology")}
+                  "own_climatology": maps.attrs.get("own_climatology"),
+                  "dry_mask": dry.convention(variable) if dry is not None else "none",
+                  "n_cells": n_cells,
+                  "dry_fraction": round(1 - n_cells / n_all, 4) if n_all else np.nan}
         for name, field in maps.data_vars.items():
             if name in ("n_years", "base_rate"):
                 continue
@@ -322,10 +334,16 @@ def product_summary_rows(maps: xr.Dataset, mask: xr.DataArray, system: str, mode
                              "deciding": metric == deciding,
                              "discrimination": name == discrimination,
                              "no_skill_value": no_skill,
-                             "median": float(values.where(mask).median()),
-                             "fraction_positive": (fraction_above(values, mask, no_skill)
+                             "median": float(values.where(cells).median()),
+                             "fraction_positive": (fraction_above(values, cells, no_skill)
                                                    if good_when_positive else np.nan)})
     return rows
+
+
+def mme_columns(maps: xr.Dataset) -> dict:
+    """The columns only a multi-model row carries, read back from its netCDF attributes."""
+    return {"n_models": maps.attrs.get("n_models"), "method": "recommended",
+            "methods": maps.attrs.get("methods", "")}
 
 
 def eligibility_table(table: pd.DataFrame, min_fraction: float = MIN_FRACTION) -> pd.DataFrame:
@@ -435,6 +453,67 @@ def _write_summary(cfg, ctx, out: Path, rows: list[dict],
     return register.to_dict("records")
 
 
+def product_label(cfg, variable: str, scale: str, product: str) -> str:
+    """Label of a product in the catalogue (the netCDF attribute is overwritten by CF)."""
+    from eccas_s2s.products.catalogue import catalogue
+
+    for item in catalogue(variable, scale, cfg.thresholds.get(variable, {})):
+        if item.name == product:
+            return item.label or product
+    return product
+
+
+def open_metric_files(folder: Path) -> xr.Dataset | None:
+    """The score maps of one folder (``<metric>.nc``, gains excluded), as one dataset."""
+    files = [f for f in sorted(folder.glob("*.nc")) if not f.name.startswith("gain_")]
+    if not files:
+        return None
+    maps = xr.merge([open_cf(f) for f in files], combine_attrs="override").load()
+    return maps.drop_vars([v for v in ("time_bnds",) if v in maps.variables])
+
+
+def rows_from_netcdf(cfg, ctx, out: Path, dry: DryMasks, blocks=None) -> list[dict]:
+    """
+    Summary rows read back from the score netCDFs of the raw tree.
+
+    ``blocks`` restricts the reading to some ``(system, model, scale, variable)``
+    — those a run reuses instead of computing; ``None`` reads the whole tree.
+    """
+    folders = [f for f in sorted((out / "netcdf").glob("*/*/*/*")) if any(f.glob("*.nc"))]
+    shapefile = cfg.raw["paths"]["shapefile"]
+    rows, masks = [], {}
+    todo = []
+    for folder in folders:
+        system, model = folder.parent.parent.parent.name.split("_", 1)
+        block = (system, model, folder.parent.parent.name, folder.parent.name)
+        if blocks is None or block in blocks:
+            todo.append((folder, *block))
+    if not todo:
+        return rows
+    progress = ctx.progress(len(todo), "synthèse brute")
+    for folder, system, model, scale, variable in todo:
+        maps = open_metric_files(folder)
+        for f in sorted(folder.glob("*.nc")):
+            ctx.record_input(f, role="skill_netcdf")
+        first = maps[[v for v in maps.data_vars if v != "n_years"][0]].isel(period=0, drop=True)
+        if "category" in first.dims:
+            first = first.isel(category=0, drop=True)
+        grid = (first.sizes["latitude"], first.sizes["longitude"], float(first["latitude"][0]))
+        if grid not in masks:
+            masks[grid] = mask_like(shapefile, first)
+        lead_of = {str(k): int(str(k).split("_")[1].lstrip("m") or 0)
+                   for k in maps["period"].values}
+        new = product_summary_rows(maps, masks[grid], system, model, variable, scale, folder.name,
+                                   lead_of, stream=maps.attrs.get("stream", "daily"), dry=dry)
+        for row in new:
+            row["product_label"] = product_label(cfg, variable, scale, folder.name)
+            if system == "mme":
+                row.update(mme_columns(maps))
+        rows += new
+        progress.step(f"{system} {model} {scale} {folder.name}")
+    return rows
+
+
 def rebuild_summary(config: str, min_fraction: float = MIN_FRACTION) -> RunContext:
     """
     Rebuild the summary table and the register from the netCDF scores.
@@ -445,37 +524,53 @@ def rebuild_summary(config: str, min_fraction: float = MIN_FRACTION) -> RunConte
     """
     cfg = load_cycle(config)
     out = skill_dir(cfg)
-    shapefile = cfg.raw["paths"]["shapefile"]
+    dry = DryMasks(cfg)
     with RunContext(cfg, step="skill_raw_summary") as ctx:
-        rows = []
-        for folder in sorted((out / "netcdf").glob("*/*/*/*")):
-            files = sorted(folder.glob("*.nc"))
-            if not files:
-                continue
-            system, model = folder.parent.parent.parent.name.split("_", 1)
-            scale, variable, product = (folder.parent.parent.name, folder.parent.name,
-                                        folder.name)
-            maps = xr.merge([open_cf(f) for f in files],
-                            combine_attrs="override").load()
-            for f in files:
-                ctx.record_input(f, role="skill_netcdf")
-            first = maps[[v for v in maps.data_vars if v != "n_years"][0]]
-            mask = mask_like(shapefile, first.isel(period=0, drop=True, missing_dims="ignore")
-                             .isel(category=0, drop=True) if "category" in first.dims
-                             else first.isel(period=0, drop=True))
-            lead_of = {str(k): int(str(k).split("_")[1].lstrip("m") or 0)
-                       for k in maps["period"].values}
-            rows += product_summary_rows(maps, mask, system, model, variable, scale, product,
-                                         lead_of, stream=maps.attrs.get("stream", "daily"))
-            ctx.log.info("%s %s %s %s %s : %d période(s)", system, model, variable, scale,
-                         product, maps.sizes["period"])
+        ctx.record_parameter("dry_mask", dry.convention())
+        rows = rows_from_netcdf(cfg, ctx, out, dry)
         ctx.record_parameter("eligibility", _write_summary(cfg, ctx, out, rows, min_fraction))
     return ctx
 
 
+def _to_compute(cfg, ctx, signatures, reuse: bool, reused: set, system: str, model: str,
+                variable: str, stream: str, scales, selection, metrics):
+    """
+    Scales of one model whose scores must be computed, and the signatures to record.
+
+    The others are made available in this cycle and added to ``reused``.
+    """
+    if system != "c3s":
+        return scales, {}
+    periods = cfg.periods_for(horizon_days(cfg, system, model), tuple(scales),
+                              selection=selection) if scales else []
+    todo, signed = [], {}
+    for scale in scales:
+        try:
+            wanted = signatures.model("raw", model, variable, scale, stream, periods, metrics)
+        except (FileNotFoundError, KeyError):
+            wanted = {}                       # the run reports the missing data itself
+        block = block_name("raw", system, model, scale, variable)
+        if reuse and wanted and reuse_or_none(cfg, block, wanted, ctx):
+            reused.add((system, model, scale, variable))
+            continue
+        forget(cfg, block)
+        todo.append(scale)
+        signed[scale] = wanted
+    return todo, signed
+
+
 def run(config: str, systems=("c3s", "nmme"), variables=("precip",), models=None,
         scales=None, min_fraction: float = MIN_FRACTION,
-        selection=None, metrics: str = "deciding") -> RunContext:
+        selection=None, metrics: str = "deciding", reuse: bool = True) -> RunContext:
+    """
+    Score the raw hindcasts, or reuse their scores when they already exist.
+
+    ``reuse`` applies the rule of :mod:`eccas_s2s.operations.hindcast_scores`:
+    the scores of a model are kept, or taken from another year of the same
+    initialisation month, when the data and the settings are the same; otherwise
+    they are computed. ``reuse=False`` computes everything again. The summary and
+    the registers are rebuilt in both cases, with the dry mask in force.
+    """
     cfg = load_cycle(config)
     out = skill_dir(cfg)
     scales = list(scales) if scales else cfg.scales
@@ -494,8 +589,17 @@ def run(config: str, systems=("c3s", "nmme"), variables=("precip",), models=None
         announce_subset(cfg, ctx, selection)
         ctx.record_parameter("cross_validation", cfg.cv_scheme)
         ctx.record_parameter("mask", str(cfg.raw["paths"]["shapefile"]))
+        dry = DryMasks(cfg)
+        ctx.record_parameter("dry_mask", dry.convention())
 
         summary, eligibility = [], []
+        ctx.record_parameter("reuse", reuse)
+        signatures, reused = Signatures(cfg), set()
+        wanted_models = [(s, m) for s in systems
+                         for m in (cfg.c3s_models if s == "c3s"
+                                   else cfg.raw["systems"]["nmme"]["models"])
+                         if models is None or m in models]
+        progress = ctx.progress(len(wanted_models) * len(list(variables)), "skill brut (modèles)")
         for system in systems:
             candidates = (list(cfg.c3s_models) if system == "c3s"
                           else list(cfg.raw["systems"]["nmme"]["models"]))
@@ -515,6 +619,9 @@ def run(config: str, systems=("c3s", "nmme"), variables=("precip",), models=None
                         continue                       # NMME is monthly: no daily extremes
                     groups = hindcast_streams(cfg, system, model, variable, sys_scales)
                     for stream, stream_scales in groups.items():
+                        stream_scales, signed = _to_compute(
+                            cfg, ctx, signatures, reuse, reused, system, model, variable,
+                            stream, stream_scales, selection, metrics)
                         if not stream_scales:
                             continue
                         try:
@@ -584,15 +691,23 @@ def run(config: str, systems=("c3s", "nmme"), variables=("precip",), models=None
                                                      variable, scale, name, ctx)
                                 summary += product_summary_rows(
                                     merged, mask, system, model, variable, scale, name,
-                                    {p.key: p.month_offset for p in scale_periods}, stream)
+                                    {p.key: p.month_offset for p in scale_periods}, stream,
+                                    dry)
                             ctx.log.info("  %s %s : %d produit(s) noté(s) sur %d période(s)",
                                          scale, variable, len(by_product), len(scale_periods))
+                            if signed.get(scale):
+                                record(cfg, block_name("raw", system, model, scale, variable),
+                                       signed[scale], ctx.run_id)
                             del by_product
                             gc.collect()
 
                         del pairs
                         gc.collect()
+                    progress.step(f"{system} {model} {variable}")
 
+        if reused:
+            summary += rows_from_netcdf(cfg, ctx, out, dry, reused)
+        ctx.record_parameter("reused_blocks", sorted("/".join(b) for b in reused))
         eligibility = _write_summary(cfg, ctx, out, summary, min_fraction) or eligibility
         ctx.record_parameter("eligibility", eligibility)
     return ctx
@@ -611,6 +726,8 @@ def main(argv=None):
                     help="métriques par produit : deciding (défaut : la métrique décisive, "
                          "sa version débiaisée et la discrimination), reported, all, "
                          "ou une liste explicite (rpss groc roc_area)")
+    ap.add_argument("--recompute", action="store_true",
+                    help="recalculer même si les scores de ce mois d'initialisation existent")
     add_period_arguments(ap)
     ap.add_argument("--from-maps", action="store_true",
                     help="reconstruire seulement le tableau de synthèse à partir des cartes déjà écrites")
@@ -620,7 +737,8 @@ def main(argv=None):
         return
     run(args.config, args.systems, args.variables, args.models, args.scales,
         args.min_fraction, selection=selected_periods(args),
-        metrics=args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics))
+        metrics=args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics),
+        reuse=not args.recompute)
 
 
 if __name__ == "__main__":

@@ -136,7 +136,10 @@ def run(config: str, variables=("precip",), scales=None, kinds=("raw", "calibrat
             if not root.exists():
                 ctx.warn(f"{kind} : aucun produit multi-modèle")
                 continue
-            for path in sorted(root.glob("*/*/*/*/*.nc")):
+            paths = sorted(root.glob("*/*/*/*/*.nc"))
+            progress = ctx.progress(len(paths), f"cartes de prévision {kind}")
+            for path in paths:
+                progress.step(f"{path.parents[2].name} {path.parent.name} {path.stem}")
                 variable, scale, scheme, product = [p.name for p in
                                                     (path.parents[3], path.parents[2],
                                                      path.parents[1], path.parents[0])]

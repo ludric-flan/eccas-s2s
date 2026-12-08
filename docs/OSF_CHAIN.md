@@ -1,6 +1,6 @@
 # Chaîne OSF CAPC-AC dans eccas-s2s — guide d'utilisation
 
-Workflow de référence : `WORKFLOW_OSF_CAPC-AC_v0.3` (page web et `.md` dans `Previsions_S2S/`).
+Workflow de référence : `WORKFLOW_OSF_CAPC-AC_v0.4` (page web et `.md` dans `Previsions_S2S/`).
 La chaîne tourne **chaque mois** avec l'initialisation du mois (1 cycle = 1 fichier `config/cycle_YYYYMM.yaml`).
 
 ## Environnement
@@ -49,6 +49,7 @@ Les cartes de scores par point de grille sont calculées en Python (`eccas_s2s.v
 | | *`--metrics all` trace aussi les compagnons ; `--products` restreint le catalogue* | |
 | E4 · diagrammes de fiabilité et ROC (R) | `python scripts/run_skill_diagrams.py --config config/cycle_202609.yaml --scales month season` | P2 |
 | E4 · reconstruire le tableau de synthèse depuis les netCDF | `python scripts/run_skill_raw.py --config config/cycle_202609.yaml --from-maps` | P2 |
+| E4–E6 · mois d'initialisation déjà vérifiés, et ceux qui restent à calculer | `python scripts/run_hindcast_scores.py --config config/cycle_202611.yaml` | P6 |
 | E5 · calibration, scores, comparaison, registre | voir « Calibration et comparaison (phase P3) » | P3 |
 | E6 · produits multi-modèles (brut et calibré, trois schémas) | `python scripts/run_multimodel.py --config config/cycle_202609.yaml --periods all-seasons` | P6 |
 | E6 · cartes de prévision multi-modèles | `python scripts/run_plot_multimodel.py --config config/cycle_202609.yaml` | P6 |
@@ -98,6 +99,8 @@ Tester une requête sans télécharger : ajouter `--dry-run`.
 | `eccas_s2s.products.masks` | masque de saison sèche (méthodes `iri` par défaut, `relative`, `absolute`) |
 | `eccas_s2s.products.forecast` | produits d'une prévision (cumul, anomalie, probabilités, seuils, SPI) et combinaison multi-modèle |
 | `eccas_s2s.registry` | registres d'un cycle (`registry/<YYYYMM>/`), lecture, écriture et fusion des tables |
+| `eccas_s2s.operations.hindcast_scores` | signatures et réutilisation des scores de hindcast, par mois d'initialisation |
+| `eccas_s2s.operations.dry_season` | masque sec des périodes, commun aux produits, aux cartes de scores, aux synthèses et aux diagrammes |
 | `eccas_s2s.viz.maps` | panneaux de cartes CEEAC |
 | `eccas_s2s.validate.cv` | validation croisée LOYO (moyenne et quantiles laissant l'année dehors) |
 | `eccas_s2s.validate.pairs` | couples prévision/observation, catégories observées et probabilités des terciles |
@@ -273,10 +276,27 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   « score négatif » sur ces cartes. Raison : en NDJ 2026-27 le nord du Tchad, en saison sèche,
   affichait un RPSS calibré supérieur à 0,5, valeur sans signification quand les années du
   hindcast sont presque toutes à zéro. Les **netCDF des scores gardent toutes les mailles** :
-  `medians_outside_dry_mask()` relit les médianes hors masque (OP_10), et `--no-dry-mask`
-  (`run_plot_skill_raw.py`) trace tout. Les synthèses `skill_*_summary.csv` et les registres
-  restent calculés sur le masque CEEAC entier. Pour 202611, le masque couvre 30 à 46 % de la
-  CEEAC selon la saison.
+  `--no-dry-mask` (`run_plot_skill_raw.py`) trace tout. Pour 202611, le masque couvre 30 à 46 %
+  de la CEEAC selon la saison.
+- **Décisions sur les mailles en saison seulement (D53, 08/12/2026).** Tout ce qui résume un
+  score de pluie sur la CEEAC écarte les mailles sèches **de la période** : médianes et surfaces
+  des synthèses, comparaison brut ↔ calibré, donc registres et méthodes recommandées, poids
+  `skill` du multi-modèle, couples des diagrammes de fiabilité et ROC. Les colonnes `dry_mask`,
+  `n_cells` et `dry_fraction` des synthèses le disent ligne par ligne. La calibration elle-même
+  est ajustée maille par maille : une maille sèche n'influence pas ses voisines. Après un
+  changement de convention du masque, `run_skill_raw.py --from-maps` puis
+  `run_calibrate_hindcast.py --rebuild-tables` refont tables et registres en une dizaine de
+  minutes. Effet sur 202611 : 77 décisions de calibration sur 208 changent.
+- **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
+  d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
+  `run_skill_multimodel` reprennent les scores existants du même mois quand les données
+  (hindcast, observation) et les réglages sont identiques, et les **calculent obligatoirement**
+  sinon. Les signatures sont dans `skill/<cycle>/hindcast_scores.json` ; `--recompute`
+  (`RECALCULER = True` dans les notebooks) force le calcul. Toute modification du code qui
+  change la valeur d'un score doit augmenter `SCORING_VERSION` (`hindcast_scores.py`).
+- **Écran et journal (08/12/2026).** Le notebook montre les étapes, les avertissements
+  opérationnels et des lignes d'avancement (compte, pourcentage, temps écoulé et restant). La
+  liste des fichiers et les avertissements techniques de Python vont dans `run.log`.
 - **Dates des cumuls C3S :** le champ de l'échéance +24 h (daté du 2 à 00 UTC) contient la pluie du **1er**. L'ancienne chaîne décalait toutes les périodes d'un jour ; la chaîne OSF les aligne sur le calendrier des observations. Voir le notebook 00, section 4.
 - **Périodes complètes uniquement :** une période qui dépasse l'horizon du modèle n'est pas produite.
 - **Indicateurs de saison :** produits seulement si toute leur fenêtre de référence est dans la prévision ; une fenêtre déjà commencée n'est pas complétée avec des observations.
@@ -350,7 +370,7 @@ Deux familles :
 | `pedagogiques/05_calibration.ipynb` | pédagogique | pourquoi une méthode par produit, lire un gain sans se tromper, pourquoi l'anomalie et le SPI restent bruts |
 | `operationnels/OP_08_calibration.ipynb` | opérationnel | calibration, scores calibrés, comparaison, registre du cycle, cartes de gain et diagrammes ; `RECONSTRUIRE = True` pour reprendre après une interruption |
 | `operationnels/OP_09_multimodele.ipynb` | opérationnel | produits multi-modèles brut et calibré (3 schémas de poids), cartes de prévision, part du total annuel |
-| `operationnels/OP_10_verification_multimodele.ipynb` | opérationnel | vérification du multi-modèle (scores, cartes, diagrammes) et comparaison aux modèles seuls ; long en calibré (≈ 45 min par période) |
+| `operationnels/OP_10_verification_multimodele.ipynb` | opérationnel | vérification du multi-modèle (scores, cartes, diagrammes) et comparaison aux modèles seuls ; ≈ 6 h la première fois qu'un mois d'initialisation est traité, quelques minutes ensuite |
 
 ## Git
 
