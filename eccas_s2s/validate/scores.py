@@ -12,8 +12,8 @@ Conventions
   ``year`` dimension;
 * probabilistic scores take a ``category`` dimension (BN, NN, AN) of forecast
   probabilities and the observed category index (0, 1, 2);
-* the reference of the skill scores is the climatological forecast (1/3 in each
-  category), as in the Draft Framework.
+* the reference of the skill scores is the climatological forecast, as in the
+  Draft Framework: 1/3 in each tercile, 16 / 68 / 16 % for the SPI classes.
 """
 from __future__ import annotations
 
@@ -43,8 +43,8 @@ def _rank_along_year(da: xr.DataArray, year_dim: str) -> xr.DataArray:
 
 
 def deterministic_scores(forecast: xr.DataArray, obs: xr.DataArray,
-                         year_dim: str = YEAR, climatology: xr.DataArray | None = None
-                         ) -> xr.Dataset:
+                         year_dim: str = YEAR, climatology: xr.DataArray | None = None,
+                         forecast_climatology: xr.DataArray | None = None) -> xr.Dataset:
     """
     Bias, MAE, RMSE, MSESS, Pearson, Spearman and ACC per grid point.
 
@@ -63,6 +63,11 @@ def deterministic_scores(forecast: xr.DataArray, obs: xr.DataArray,
     ACC read −0.37 instead of −0.10. With both sides referred to the same LOYO
     climatology the artefact disappears, and a method with no information scores
     around zero, as it should.
+
+    ``forecast_climatology`` is the reference of the **forecast** anomalies when
+    it is not the observed one: a raw model is biased, and its anomalies are
+    taken from its own climatology (D57) — referred to the observed one, its bias
+    would be read as a lack of correlation.
     """
     valid = forecast.notnull() & obs.notnull()
     f = forecast.where(valid)
@@ -76,7 +81,10 @@ def deterministic_scores(forecast: xr.DataArray, obs: xr.DataArray,
     reference = o.mean(year_dim) if climatology is None else climatology.where(valid)
     mse_clim = ((o - reference) ** 2).mean(year_dim)
 
-    fa = f - (f.mean(year_dim) if climatology is None else reference)
+    if forecast_climatology is not None:
+        fa = f - forecast_climatology.where(valid)
+    else:
+        fa = f - (f.mean(year_dim) if climatology is None else reference)
     oa = o - reference
     denom = np.sqrt((fa ** 2).sum(year_dim) * (oa ** 2).sum(year_dim))
     pearson = (fa * oa).sum(year_dim) / denom.where(denom > 0)
@@ -118,9 +126,15 @@ def _observed_matrix(obs_cat: xr.DataArray, n_cat: int, cat_dim: str) -> xr.Data
 
 
 def rps_scores(prob: xr.DataArray, obs_cat: xr.DataArray, year_dim: str = YEAR,
-               cat_dim: str = "category", n_members: int | None = None) -> xr.Dataset:
+               cat_dim: str = "category", n_members: int | None = None,
+               climatology=None) -> xr.Dataset:
     """
-    Ranked probability score and skill score (reference: climatology 1/K).
+    Ranked probability score and skill score against climatology.
+
+    The climatological forecast is ``1/K`` in each category unless
+    ``climatology`` gives the K probabilities: the SPI classes are worth 16, 68
+    and 16 %, and against 1/3 each a forecast without any information would earn
+    an RPSS of +0.17 (D57).
 
     ``prob`` has a ``category`` dimension in increasing order (BN, NN, AN);
     ``obs_cat`` holds the observed category index. The sum of squared
@@ -139,7 +153,7 @@ def rps_scores(prob: xr.DataArray, obs_cat: xr.DataArray, year_dim: str = YEAR,
     published as well, because it is the one the user actually experiences: it
     measures the probabilities **as delivered**, sampling noise included.
 
-    The climatological reference needs no correction: 1/K is an exact value, not
+    The climatological reference needs no correction: it is an exact value, not
     an estimate from a sample.
     """
     n_cat = prob.sizes[cat_dim]
@@ -150,8 +164,9 @@ def rps_scores(prob: xr.DataArray, obs_cat: xr.DataArray, year_dim: str = YEAR,
     norm = n_cat - 1
     rps = ((cum_f - cum_o) ** 2).sum(cat_dim).where(valid).mean(year_dim) / norm
 
-    clim = xr.full_like(prob, 1.0 / n_cat)
-    rps_clim = (((clim.cumsum(cat_dim) - cum_o) ** 2).sum(cat_dim)).where(valid).mean(year_dim) / norm
+    reference = np.full(n_cat, 1.0 / n_cat) if climatology is None else np.asarray(climatology)
+    cum_c = xr.DataArray(np.cumsum(reference), dims=cat_dim, coords={cat_dim: cum_o[cat_dim]})
+    rps_clim = ((cum_c - cum_o) ** 2).sum(cat_dim).where(valid).mean(year_dim) / norm
     n = valid.sum(year_dim)
     ds = xr.Dataset({"rps": rps, "rps_clim": rps_clim,
                      "rpss": 1 - rps / rps_clim.where(rps_clim > 0), "n_years": n})

@@ -47,8 +47,9 @@ from eccas_s2s.operations import c3s_totals
 from eccas_s2s.operations.dry_season import _archives
 from eccas_s2s.settings import load_cycle
 
-#: to be increased when the code changes the value of a score
-SCORING_VERSION = 1
+#: to be increased when the code changes the value of a score (2: references of
+#: the SPI, of its classes and of the raw anomaly, D57)
+SCORING_VERSION = 2
 STATE_FILE = "hindcast_scores.json"
 MONTHS_FR = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
              "septembre", "octobre", "novembre", "décembre")

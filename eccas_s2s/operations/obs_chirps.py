@@ -35,7 +35,7 @@ import xarray as xr
 from eccas_s2s.obs.chirps import expand_paths, open_chirps_daily, process_daily, write_totals
 from eccas_s2s.obs.climatology import normals
 from eccas_s2s.obs.regrid import block_average, snap_coords
-from eccas_s2s.io.netcdf import save as save_cf
+from eccas_s2s.io.netcdf import open_cf, save as save_cf
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
 
@@ -104,7 +104,7 @@ def load_archives(cfg, resolution: str | None = None) -> tuple[xr.DataArray, xr.
 
 def load_normals(cfg, resolution: str | None = None) -> xr.Dataset:
     res = resolution or base_resolution(cfg)
-    return snap_coords(xr.open_dataset(derived_paths(cfg)[f"normals_{res}"]))
+    return snap_coords(open_cf(derived_paths(cfg)[f"normals_{res}"]))
 
 
 def run(config: str, rebuild: bool = False) -> RunContext:

@@ -36,7 +36,8 @@ import pandas as pd
 import xarray as xr
 
 from eccas_s2s.products.catalogue import CATEGORIES, EVENT, VALUE, catalogue
-from eccas_s2s.products.raw_products import SPI_CLASS_BOUND, cumul_to_spi, fit_gamma
+from eccas_s2s.products.raw_products import (SPI_CLASS_BOUND, SPI_CLASS_PROBABILITIES,
+                                             cumul_to_spi, fit_gamma)
 from eccas_s2s.validate.cv import loyo_mean, loyo_quantile
 from eccas_s2s.validate.pairs import observed_categories
 from eccas_s2s.validate.scores import brier_scores, deterministic_scores, groc, roc_area, rps_scores
@@ -216,6 +217,7 @@ class ObservationContext:
                        for p in self.products if p.kind == EVENT}
         self._spi = None
         self._spi_thresholds = None
+        self._gammas = None
 
     @property
     def spi(self) -> xr.DataArray:
@@ -223,6 +225,33 @@ class ObservationContext:
         if self._spi is None:
             self._spi = loyo_spi(self.obs, self.year_dim)
         return self._spi
+
+    def spi_of(self, values: xr.DataArray) -> xr.DataArray:
+        """
+        SPI of totals that live on the **observed** scale (a calibrated forecast).
+
+        The gamma is the observed one, fitted without the year — the convention
+        of the published product (``products.forecast._spi_value``). Fitting it
+        on the forecast means themselves would stretch them to the variance of an
+        observed SPI, and a forecast with a correlation of 0.1 would then score
+        an MSESS near −0.8 whatever its worth (D57).
+        """
+        space = [d for d in self.obs.dims if d != self.year_dim]
+        years = list(self.obs[self.year_dim].values)
+        if self._gammas is None:
+            self._gammas = {y: fit_gamma(self.obs.sel({self.year_dim: [v for v in years if v != y]})
+                                         .transpose(self.year_dim, *space).values) for y in years}
+        out = []
+        for y in years:
+            this = values.sel({self.year_dim: y}).transpose(*space)
+            out.append(this.copy(data=cumul_to_spi(this.values, *self._gammas[y]))
+                       .expand_dims({self.year_dim: [y]}))
+        return xr.concat(out, dim=self.year_dim)
+
+    @property
+    def anomaly(self) -> xr.DataArray:
+        """Observed anomaly of each year, from the climatology of the others."""
+        return self.obs - self.climatology
 
     @property
     def spi_thresholds(self) -> tuple[xr.DataArray, xr.DataArray]:
@@ -266,8 +295,9 @@ def product_probabilities(dist, ctx: ObservationContext, product, cache: dict | 
             if spi_m is None:
                 spi_m = cache["spi_members"] = loyo_spi(dist.members, year_dim,
                                                         pool_dims=[member_dim])
-            p_dry = (spi_m < -SPI_CLASS_BOUND).mean(member_dim)
-            p_wet = (spi_m > SPI_CLASS_BOUND).mean(member_dim)
+            known = spi_m.notnull().any(member_dim)        # no gamma, no SPI class
+            p_dry = (spi_m < -SPI_CLASS_BOUND).mean(member_dim).where(known)
+            p_wet = (spi_m > SPI_CLASS_BOUND).mean(member_dim).where(known)
         else:
             low, high = ctx.spi_thresholds
             p_dry = dist.prob_below(low)
@@ -289,11 +319,21 @@ def product_probabilities(dist, ctx: ObservationContext, product, cache: dict | 
 
 
 def _value_pair(dist, ctx: ObservationContext, product, cache: dict):
-    """Forecast and observation of a value product, on the product's own scale."""
+    """
+    Forecast and observation of a value product, as the product is published.
+
+    An anomaly is taken from the climatology of the series it belongs to — the
+    model's own for a raw ensemble, whose bias then cancels, the observed one for
+    a calibrated forecast — always without the year being verified.
+    """
+    own = bool(getattr(dist, "uses_own_climatology", False))
+    if product.name == "anomalie":
+        mean = dist.mean()
+        reference = loyo_mean(mean, dims=[], year_dim=ctx.year_dim) if own else ctx.climatology
+        return mean - reference, ctx.anomaly
     if product.name != "spi":
         return dist.mean(), ctx.obs
     if "spi" not in cache:
-        own = bool(getattr(dist, "uses_own_climatology", False))
         if own and hasattr(dist, "members"):
             member_dim = getattr(dist, "member_dim", MEMBER)
             spi_m = cache.get("spi_members")
@@ -302,8 +342,10 @@ def _value_pair(dist, ctx: ObservationContext, product, cache: dict):
                                                         pool_dims=[member_dim])
             # the reference chain averages the members' SPI, not the SPI of the mean
             cache["spi"] = spi_m.mean(member_dim)
-        else:
+        elif own:                                  # a raw system without members
             cache["spi"] = loyo_spi(dist.mean(), ctx.year_dim)
+        else:
+            cache["spi"] = ctx.spi_of(dist.mean())
     return cache["spi"], ctx.spi
 
 
@@ -325,7 +367,8 @@ def forecast_field(dist, ctx: ObservationContext, product, cache: dict | None = 
 def observed_of(ctx: ObservationContext, product):
     """Observed counterpart of a product: the value, the category index or the 0/1 event."""
     if product.kind == VALUE:
-        return ctx.spi if product.name == "spi" else ctx.obs
+        return {"spi": lambda: ctx.spi, "anomalie": lambda: ctx.anomaly}.get(
+            product.name, lambda: ctx.obs)()
     if product.name == "terciles":
         return ctx.obs_cat
     if product.name == "spi_classes":
@@ -336,35 +379,41 @@ def observed_of(ctx: ObservationContext, product):
 
 
 def score_one(product, forecast, observed, ctx: ObservationContext, metrics,
-              n_members: int | None = None, det=None):
+              n_members: int | None = None, own: bool = False):
     """
     The metrics of one product, from its forecast quantity and its observation.
 
     The single place where a score is computed in the chain: a model, a
     calibration method and a multi-model all come through here, which is what
-    makes their numbers comparable. ``det`` carries the deterministic scores
-    already computed for the total, so that the anomaly — which differs from it
-    by a constant every skill score removes — does not pay for them twice.
+    makes their numbers comparable. ``own`` marks a raw forecast, whose totals
+    are compared with its own climatology when a correlation is asked for.
+
+    The reference is a forecast without information, which must not earn skill:
+    the mean of the other years for a total, 0 for an anomaly or an SPI (already
+    leave-one-year-out), 1/3 per tercile, 16 / 68 / 16 % for the SPI classes, the
+    sample frequency for an event.
     """
     year_dim = ctx.year_dim
     has_members = n_members is not None and n_members > 1
     fields: dict = {}
 
     if product.kind == VALUE:
-        if product.name in ("cumul", "anomalie"):
-            det = det if det is not None else deterministic_scores(
-                forecast, observed, year_dim, climatology=ctx.climatology)
-            scores = det
-        else:                                     # SPI: scored on the SPI scale
+        if product.name == "cumul":
+            scores = deterministic_scores(
+                forecast, observed, year_dim, climatology=ctx.climatology,
+                forecast_climatology=loyo_mean(forecast, dims=[], year_dim=year_dim)
+                if own else None)
+        else:                                     # anomaly, SPI: departures already
             scores = deterministic_scores(forecast, observed, year_dim,
-                                          climatology=loyo_mean(observed, dims=[],
-                                                                year_dim=year_dim))
+                                          climatology=xr.zeros_like(observed, dtype=float))
         fields = {m: scores[m] for m in metrics if m in scores}
         n_years = scores["n_years"]
 
     elif product.kind == CATEGORIES:
         rps = rps_scores(forecast, observed, year_dim,
-                         n_members=n_members if has_members else None)
+                         n_members=n_members if has_members else None,
+                         climatology=SPI_CLASS_PROBABILITIES
+                         if product.name == "spi_classes" else None)
         for m in metrics:
             if m in rps:
                 fields[m] = rps[m]
@@ -378,6 +427,9 @@ def score_one(product, forecast, observed, ctx: ObservationContext, metrics,
         n_years = rps["n_years"]
 
     else:                                          # EVENT
+        # sample frequency, the demanding reference: against the frequency of the
+        # other years, a smoothed climatology without any forecast earns +0.025
+        # (positive over 84 % of the cells, 202611), as much as a calibrated model
         brier = brier_scores(forecast, observed, observed.mean(year_dim), year_dim,
                              n_members=n_members if has_members else None)
         for m in metrics:
@@ -391,10 +443,10 @@ def score_one(product, forecast, observed, ctx: ObservationContext, metrics,
         n_years = brier["n_years"]
 
     if not fields:
-        return None, det
+        return None
     ds = xr.Dataset(fields)
     ds["n_years"] = n_years
-    return ds, det
+    return ds
 
 
 def product_maps(dist, ctx: ObservationContext, mode: str = "deciding",
@@ -411,7 +463,6 @@ def product_maps(dist, ctx: ObservationContext, mode: str = "deciding",
     has_members = hasattr(dist, "members") and dist.members.sizes.get(
         getattr(dist, "member_dim", MEMBER), 1) > 1
     out: dict[str, xr.Dataset] = {}
-    det = None
     cache: dict = {}
 
     for product in ctx.products:
@@ -426,8 +477,9 @@ def product_maps(dist, ctx: ObservationContext, mode: str = "deciding",
         observed = (ctx.obs_cat if product.name == "terciles" else
                     ctx.spi_classes if product.name == "spi_classes" else
                     observed_of(ctx, product))
-        ds, det = score_one(product, forecast, observed, ctx, metrics,
-                            n_members if has_members else None, det)
+        ds = score_one(product, forecast, observed, ctx, metrics,
+                       n_members if has_members else None,
+                       own=bool(getattr(dist, "uses_own_climatology", False)))
         if ds is None:
             continue
         ds.attrs = {"product": product.name, "label": product.label, "kind": product.kind,
@@ -435,13 +487,14 @@ def product_maps(dist, ctx: ObservationContext, mode: str = "deciding",
                     "own_climatology": int(bool(getattr(dist, "uses_own_climatology", False))
                                            and (product.name in OWN_QUANTILE
                                                 or product.name in ("terciles", "spi_classes",
-                                                                    "spi")))}
+                                                                    "spi", "anomalie")))}
         out[product.name] = ds
     return out
 
 
 def score_fields(fields: dict, ctx: ObservationContext, mode: str = "deciding",
-                 n_members: int | None = None, products=None) -> dict[str, xr.Dataset]:
+                 n_members: int | None = None, products=None, own: bool = False
+                 ) -> dict[str, xr.Dataset]:
     """
     Score maps of products that are **already formed**, product by product.
 
@@ -453,7 +506,6 @@ def score_fields(fields: dict, ctx: ObservationContext, mode: str = "deciding",
     summary table of phases P2 and P3 beside the models it combines.
     """
     out: dict[str, xr.Dataset] = {}
-    det = None
     for product in ctx.products:
         if product.name not in fields:
             continue
@@ -462,8 +514,8 @@ def score_fields(fields: dict, ctx: ObservationContext, mode: str = "deciding",
         metrics = wanted_metrics(product, mode, n_members is not None and n_members > 1)
         if not metrics:
             continue
-        ds, det = score_one(product, fields[product.name], observed_of(ctx, product), ctx,
-                            metrics, n_members, det)
+        ds = score_one(product, fields[product.name], observed_of(ctx, product), ctx,
+                       metrics, n_members, own=own)
         if ds is None:
             continue
         ds.attrs = {"product": product.name, "label": product.label, "kind": product.kind,

@@ -189,9 +189,8 @@ def _model_fields(cfg, ctx, kind: str, model: str, data, obs_period, octx, varia
 
     A raw model gives them all from its own ensemble. A calibrated one gives
     each product from the method the register of phase P3 recommends **for that
-    product**: the recommendations differ widely — ``ngr_const`` on the terciles,
-    ``elr`` on the quintiles, ``raw`` on the SPI, where no method beats the
-    interpolated forecast — and applying the tercile method to everything scores
+    product**: the recommendations differ widely from one product to the next
+    (the register of the cycle says which), and applying the tercile method to everything scores
     a product the register never recommended. The products are therefore grouped
     by method, each method is fitted once leave-one-year-out, and every product
     is read from its own distribution.
@@ -286,7 +285,7 @@ def _one_scale(cfg, ctx, variable: str, scale: str, kind: str, models, schemes, 
             combined = combine(fields, weights)
             used = list(fields)
             total = int(sum(members.get(m, 1) for m in used))
-            maps = score_fields(combined, octx, metrics, total)
+            maps = score_fields(combined, octx, metrics, total, own=kind == "raw")
             for name, ds in maps.items():
                 ds.attrs.update({"models": ", ".join(used), "scheme": scheme,
                                  "weight_source": source, "n_models": len(used),

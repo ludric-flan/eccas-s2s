@@ -32,7 +32,7 @@ import xarray as xr
 from eccas_s2s.obs.era5 import VARIABLES, expand_paths, open_era5_daily, process_daily
 from eccas_s2s.obs.regrid import conservative_to_degree, snap_coords
 from eccas_s2s.obs.climatology import normals
-from eccas_s2s.io.netcdf import save as save_cf
+from eccas_s2s.io.netcdf import open_cf, save as save_cf
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
 
@@ -85,7 +85,7 @@ def load_archives(cfg, resolution: str = "0p25") -> tuple[xr.Dataset, xr.Dataset
 
 def load_normals(cfg, variable: str, resolution: str = "0p25") -> xr.Dataset:
     """Normals of one temperature variable (``tmean``, ``tmax`` or ``tmin``)."""
-    ds = snap_coords(xr.open_dataset(derived_paths(cfg)[f"normals_{resolution}"]))
+    ds = snap_coords(open_cf(derived_paths(cfg)[f"normals_{resolution}"]))
     return ds.sel(variable=variable)
 
 

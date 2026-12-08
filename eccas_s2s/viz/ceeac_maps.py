@@ -20,6 +20,7 @@ import numpy as np
 from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.offsetbox import AnchoredOffsetbox, OffsetImage
 
+from eccas_s2s.products.raw_products import SPI_CLASS_PROBABILITIES
 from eccas_s2s.viz.offscreen import offscreen_when_saved
 
 DEFAULT_EXTENT = (4.0, 36.0, -21.0, 25.0)
@@ -277,7 +278,7 @@ SKILL_STYLES = {
                  levels=[-1, -0.3, -0.1, 0, 0.05, 0.1, 0.2, 0.3, 0.5, 1],
                  title="RPSS — score de probabilité par rangs réduit", label="RPSS", no_skill=0.0,
                  caption="RPSS > 0 : les probabilités des trois catégories valent mieux que la "
-                         "prévision climatologique (1/3, 1/3, 1/3). Attention : un RPSS négatif "
+                         "prévision climatologique (1/3 par tercile ; 16, 68 et 16 % pour les classes SPI). Attention : un RPSS négatif "
                          "ne veut pas dire que le modèle est inutile — il est le plus souvent "
                          "surconfiant, défaut que la calibration (P3) corrige, et il peut garder "
                          "un pouvoir de discrimination (voir les cartes ROC et GROC). Sur 24 "
@@ -719,7 +720,7 @@ SPI_CLASS_LABEL = {"BN": "Dry, SPI < −1 (clim. 16 %)", "NN": "Normal SPI (clim
                    "AN": "Wet, SPI > +1 (clim. 16 %)"}
 #: what each class is worth before any forecast: by construction of the SPI, 16 %
 #: of the years are below −1, 68 % in between and 16 % above +1
-SPI_CLASS_CLIMATOLOGY = {"BN": 15.87, "NN": 68.27, "AN": 15.87}
+SPI_CLASS_CLIMATOLOGY = {c: 100 * p for c, p in zip(("BN", "NN", "AN"), SPI_CLASS_PROBABILITIES)}
 #: first class of each bar (decision D56): the probability at which the **odds**
 #: of the class have grown as much as those of a tercile going from 33 to 40 %
 #: (× 1.33), that is 20 % for a tail and 74 %, rounded to 75 %, for the normal

@@ -52,6 +52,9 @@ CATEGORIES = ("BN", "NN", "AN")
 SPI_ZERO_THR = 0.1
 SPI_MIN_NONZERO = 10
 SPI_CLASS_BOUND = 1.0
+#: climatological probability of the dry / normal / wet SPI classes: Φ(−1), then
+#: the rest, by construction of the index
+SPI_CLASS_PROBABILITIES = (0.158655, 0.682690, 0.158655)
 SPI_CLAMP = 3.0
 
 
