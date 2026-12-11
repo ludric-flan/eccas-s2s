@@ -1,0 +1,123 @@
+"""Sorties GeoManager (D58) : codage des couches, catégories dominantes, fichier lisible par GDAL."""
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+
+from eccas_s2s.operations import geomanager_export as gx
+
+GRID = {"latitude": [0.125, 0.375], "longitude": [10.125, 10.375, 10.625]}
+
+
+def _categories(values):
+    """(category, latitude, longitude) en fractions, comme les produits multi-modèles."""
+    values = np.asarray(values, dtype=float) / 100.0
+    coords = {"category": [0, 1, 2], "latitude": GRID["latitude"][:values.shape[1]],
+              "longitude": GRID["longitude"][:values.shape[2]]}
+    return xr.DataArray(values, dims=("category", "latitude", "longitude"), coords=coords)
+
+
+def _dry(values):
+    values = np.asarray(values, dtype=bool)
+    return xr.DataArray(values, dims=("latitude", "longitude"),
+                        coords={"latitude": GRID["latitude"][:values.shape[0]],
+                                "longitude": GRID["longitude"][:values.shape[1]]})
+
+
+NO_DRY = _dry([[0, 0, 0], [0, 0, 0]])
+
+
+def test_tercile_layers_follow_the_script():
+    # BN, NN, AN par maille : AN fort, BN fort, NN fort, rien, 39 % AN, AN et BN à 40 %
+    prob = _categories([[[20, 50, 15], [30, 26, 40]],
+                        [[30, 20, 70], [40, 35, 20]],
+                        [[50, 30, 15], [30, 39, 40]]])
+    layers = {layer.suffix: layer for layer in gx.layers_of("terciles")}
+    an = gx.encode(layers["AN"], prob, NO_DRY).values
+    assert np.isnan(an[0, 1]) and an[0, 0] == pytest.approx(50)     # 30 % < 40 % : vide
+    dom = gx.encode(layers["dominante"], prob, NO_DRY).values
+    assert dom[0, 0] == pytest.approx(250)        # AN 50 %
+    assert dom[0, 1] == pytest.approx(50)         # BN 50 %
+    assert dom[0, 2] == pytest.approx(170)        # NN 70 %
+    assert dom[1, 0] == pytest.approx(140)        # NN 40 %, AN et BN à 30 %
+    assert dom[1, 1] == pytest.approx(239)        # AN 39 % passe le seuil 38 du script
+    # AN et BN à 40 % : aucun n'a l'autre sous 33 %, NN 20 % ⇒ pas de dominante
+    assert dom[1, 2] == gx.NO_DOMINANT
+
+
+def test_tercile_rule_on_one_cell():
+    prob = _categories([[[40]], [[30]], [[30]]])
+    # BN 40 > 38 et (AN 30 < 33) ⇒ BN à 40
+    assert float(gx.tercile_dominant(prob * 100).values[0, 0]) == pytest.approx(40)
+
+
+def test_dry_season_and_floor_codes():
+    prob = _categories([[[10, 50, 15], [30, 26, 40]],
+                        [[30, 20, 70], [40, 35, 20]],
+                        [[60, 30, 15], [30, 39, 40]]])
+    dry = _dry([[1, 0, 0], [0, 0, 0]])
+    for layer in gx.layers_of("terciles"):
+        assert gx.encode(layer, prob, dry).values[0, 0] == gx.DRY_CODE
+    single = _categories([[[10, 50, 15], [30, 26, 40]]] * 3).isel(category=0, drop=True)
+    median = gx.layers_of("depassement_median")[0]
+    values = gx.encode(median, single, dry).values
+    assert values[0, 0] == gx.DRY_CODE and np.isnan(values[0, 2])   # 15 % < 35 %
+    exceed = gx.layers_of("depassement_300mm")[0]
+    values = gx.encode(exceed, single, dry).values
+    assert values[0, 0] == gx.DRY_CODE_CONTINUOUS and values[0, 2] == pytest.approx(15)
+    anomaly = gx.layers_of("anomalie")[0]
+    field = xr.DataArray([[-5.0, 1.0, 20.0], [0.0, 3.0, -40.0]], dims=("latitude", "longitude"),
+                         coords=GRID)
+    values = gx.encode(anomaly, field, dry).values
+    assert values[0, 0] == gx.DRY_CODE_CONTINUOUS and values[0, 1] == 1.0
+
+
+def test_spi_dominant_compares_with_16_68_16():
+    # sec 30 % (presque le double de 16 %) l'emporte sur normal 60 % ; normal 80 % passe 75 %
+    prob = _categories([[[30, 10, 16]], [[60, 80, 68]], [[10, 10, 16]]])
+    layers = {layer.suffix: layer for layer in gx.layers_of("spi_classes")}
+    dom = gx.encode(layers["dominante"], prob, _dry([[0, 0, 0]])).values[0]
+    assert dom[0] == pytest.approx(30)
+    assert dom[1] == pytest.approx(180)
+    assert dom[2] == gx.NO_DOMINANT                # climatologie pure
+    normal = gx.encode(layers["normal"], prob, _dry([[0, 0, 0]])).values[0]
+    assert np.isnan(normal[0]) and normal[1] == pytest.approx(80)
+
+
+def test_style_classes_match_the_user_style():
+    terciles = gx.layers_of("terciles")
+    rows = gx.style_classes(terciles[0], "season")
+    assert rows[0] == (2.0, gx.DRY_COLOR, "Saison sèche")
+    assert [r[0] for r in rows[1:]] == [50, 60, 70, 80, 90, 100]
+    assert rows[1][1] == "#FFB52E"
+    dominant = gx.style_classes(terciles[3], "season")
+    assert dominant[1][0] == 12 and dominant[2][2] == "BN 38–50 %"
+    assert [r[0] for r in dominant[-6:]] == [250, 260, 270, 280, 290, 300]
+    anomaly = gx.style_classes(gx.layers_of("anomalie")[0], "season")
+    assert anomaly[0][0] == gx.DRY_CODE_CONTINUOUS + 1 and anomaly[-1][0] is None
+    assert "reste" in gx.style_text(anomaly)
+
+
+def test_written_layer_reads_like_geomanager(tmp_path):
+    times = pd.Index(pd.to_datetime(["2026-11-01", "2026-12-01"]), name="time")
+    stack = xr.concat([xr.DataArray(np.full((2, 3), v), dims=("latitude", "longitude"),
+                                    coords=GRID) for v in (45.0, 60.0)], dim=times)
+    da = gx._finalise(stack, "prob_AN")
+    path = gx.write_layer(da, tmp_path / "terciles_AN.nc", {"title": "test"})
+    gx.check_structure(path, "prob_AN")
+    with xr.open_dataset(path) as ds:
+        assert ds.lat.values[0] > ds.lat.values[-1]
+        assert list(ds.time.dt.strftime("%Y-%m-%d").values) == ["2026-11-01", "2026-12-01"]
+        assert ds["prob_AN"].encoding["_FillValue"] == gx.NODATA
+    if gx.gdal_reads_netcdf():
+        gx.check_like_geomanager(path, "prob_AN")
+        import rasterio
+
+        with rasterio.open(path) as raster:
+            assert raster.count == 2 and raster.crs.to_epsg() == 4326
+
+
+def test_period_files_in_lead_order(tmp_path):
+    for name in ("month_m10", "month_m2", "month_m0", "notes"):
+        (tmp_path / f"{name}.nc").write_text("")
+    assert [p.stem for p in gx.period_files(tmp_path)] == ["month_m0", "month_m2", "month_m10"]

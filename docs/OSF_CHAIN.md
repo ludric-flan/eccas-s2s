@@ -55,6 +55,8 @@ Les cartes de scores par point de grille sont calculées en Python (`eccas_s2s.v
 | E6 · cartes de prévision multi-modèles | `python scripts/run_plot_multimodel.py --config config/cycle_202609.yaml` | P6 |
 | E6 · vérification du multi-modèle (scores, cartes, diagrammes) | `python scripts/run_skill_multimodel.py --config config/cycle_202609.yaml --periods all-seasons` | P6 |
 | E8 · produit informatif « part du total annuel » | `python scripts/run_season_share.py --config config/cycle_202609.yaml --scales season` | P6 |
+| E8 · sorties GeoManager (une couche par fichier, toutes les échéances sur `time`) | `python scripts/run_geomanager_export.py --config config/cycle_202611.yaml` | P6 |
+| | *calibré par défaut, `--kinds raw calibrated` pour les deux ; `--schemes`, `--scales`, `--products` restreignent. Le fichier est relu comme GeoManager le lit (GDAL netCDF puis COG) si le GDAL de l'environnement a le pilote netCDF, sinon sa structure seule est contrôlée.* | |
 
 Chaque étape existe aussi en notebook opérationnel (voir plus bas). Scripts et notebooks appellent la même fonction `run(...)` de `eccas_s2s/operations/`.
 
@@ -77,6 +79,7 @@ Tester une requête sans télécharger : ajouter `--dry-run`.
 | Registres **du cycle** | `OUTPUTS_OSF/registry/<YYYYMM>/{products_eligibility,models_eligibility,calibration_methods}.csv` |
 | Produits multi-modèles (netCDF et cartes) | `OUTPUTS_OSF/mme/<YYYYMM>/{raw,calibrated}/<variable>/<échelle>/<schéma>/…` et `…/figures/<variable>/<échelle>/<schéma>/<produit>/<produit>_<raw\|calibrated>_<schéma>_forecast_<période>.png` |
 | Part du total annuel | `OUTPUTS_OSF/climatology/<YYYYMM>/seasonal_share/` |
+| Sorties GeoManager | `OUTPUTS_OSF/mme/<YYYYMM>/geomanager/<raw\|calibrated>/<variable>/<échelle>/<schéma>/<produit>[_<couche>]_<échelle>_<kind>_<schéma>_<YYYYMM>.nc` |
 | Prévisions émises (archive) | `ARCHIVE_OSF/<YYYY>/<MM>/<run_id>/` |
 
 ## Modules OSF (phase P0)
@@ -304,6 +307,21 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   vide gagnait +0,17 de RPSS sur les classes SPI et le SPI calibré était noté sur une autre
   valeur que celle de la carte. Tests : `tests/test_osf_references.py`. Les scores du cycle
   202609 gardent l'ancienne notation ; ils ne sont pas réutilisables.
+- **Sorties GeoManager (D58, 11/12/2026).** Chaque produit multi-modèle est aussi écrit comme
+  une couche par fichier, toutes les échéances de l'échelle sur l'axe `time` (date = 1ᵉʳ jour de
+  la période), sur le modèle de `preparer_terciles_capc.py` : une seule variable, `(time, lat,
+  lon)`, latitudes décroissantes, `float32`, `_FillValue` −9999, CRS EPSG:4326 (`grid_mapping`).
+  La saison sèche est **dans la couche** : 1 pour les probabilités montrées à partir d'un seuil
+  et les cartes de catégorie dominante, −999 pour les champs continus (cumul, anomalie, SPI,
+  dépassement d'un seuil en mm). Ce que la carte PNG laisse en blanc est laissé vide : terciles
+  sous 40 %, catégories, quintiles et médiane sous 35 %, classes SPI sous 20 % (sec, humide) et
+  75 % (normal). Terciles : BN, NN, AN et catégorie dominante (règles de
+  `plot_tercile_summary`, codes p, 100 + p, 200 + p, 10 = aucune) ; classes SPI : sec, normal,
+  humide et classe dominante (règle D56, même codage). Les attributs globaux reprennent ceux du
+  run `multimodel` (modèles, poids, méthodes par modèle, masque sec, provenance) et ajoutent les
+  dates des périodes, le codage, les valeurs min/max et les classes de couleur de la carte PNG
+  (`geomanager_style`). Module `operations/geomanager_export.py`, section 2 d'OP-09. Les
+  terciles saisonniers 202611 sont identiques, valeur pour valeur, aux fichiers du script.
 - **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
   d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
   `run_skill_multimodel` reprennent les scores existants du même mois quand les données

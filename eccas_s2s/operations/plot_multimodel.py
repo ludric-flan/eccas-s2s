@@ -153,6 +153,11 @@ def run(config: str, variables=("precip",), scales=None, kinds=("raw", "calibrat
                 if periods and path.stem not in periods:
                     continue
                 with open_cf(path) as ds:
+                    if product not in ds:
+                        # a folder that is not a product (a GeoManager export
+                        # left beside the products, say): nothing to draw
+                        ctx.log.info("%s : pas de variable « %s », ignoré", path, product)
+                        continue
                     field = ds[product].load()
                     dry = ds["dry_mask"].load().astype(bool) if "dry_mask" in ds else None
                     attrs = dict(ds.attrs)

@@ -39,6 +39,9 @@ dependencies:
   - pyproj
   - rioxarray
   - rasterio
+  # GDAL lit les netCDF (sorties GeoManager, contrôle comme GeoManager) : greffons à part
+  - libgdal-netcdf
+  - libgdal-hdf5
   - regionmask
   - cartopy=0.25.*
   - xesmf
