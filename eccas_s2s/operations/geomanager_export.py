@@ -15,8 +15,12 @@ script ``preparer_terciles_capc.py`` du CAPC-AC :
 * la **saison sèche est écrite dans la couche**, avec un code que le style
   GeoManager peint en gris : 1 pour les probabilités montrées à partir d'un
   seuil (terciles, classes SPI, catégories, quintiles, médiane) et pour les
-  cartes de catégorie dominante, −999 pour les champs continus (cumul,
-  anomalie, SPI, dépassement d'un seuil en mm), où 1 serait une valeur possible ;
+  cartes de catégorie dominante ; pour les champs continus, où 1 serait une
+  valeur possible, un code près de l'échelle de la carte, car GeoManager
+  répartit 256 couleurs entre le minimum et le maximum entiers de son style :
+  −10 pour le SPI (style −10 à 3) et les dépassements d'un seuil en mm (−10 à
+  100), −300 pour l'anomalie mensuelle, −999 pour l'anomalie saisonnière et le
+  cumul, dont les classes restent assez larges ;
 * ce que la carte PNG laisse en blanc faute de signal est laissé vide
   (transparent) ; ce qu'elle colore est gardé tel quel ;
 * les attributs globaux reprennent ceux des netCDF du run ``multimodel``
@@ -80,6 +84,17 @@ DRY_CODE_CONTINUOUS = -999.0
 #: style, garde les classes de 0,25 (avec −999, tout le SPI tombait dans la
 #: dernière couleur)
 SPI_DRY_CODE = -10.0
+#: minimum du style du SPI : GeoManager (254 pas) et large_image (256) ne
+#: découpent pas la palette au même pas, et l'écart grandit avec la distance au
+#: minimum ; à −4, 2 % des mailles changent de classe (10 % à −10). Le −10,
+#: en dessous, prend la première couleur, celle de la saison sèche
+SPI_STYLE_MIN = -4.0
+#: même raison pour les dépassements d'un seuil en mm (classes de 5 % sur 0–100)
+EXCEEDANCE_DRY_CODE = -10.0
+#: et pour l'anomalie mensuelle (classes de 10 mm sur ±100 mm) : −300 reste loin
+#: des anomalies prévues (−190 mm au plus en 202609 et 202611) ; l'anomalie
+#: saisonnière (classes de 25 mm) garde −999
+ANOMALY_MONTH_DRY_CODE = -300.0
 #: aucune catégorie dominante
 NO_DOMINANT = 10.0
 DRY_COLOR = "#BEBEBE"
@@ -111,6 +126,7 @@ class Layer:
     dry_value: float = DRY_CODE_CONTINUOUS
     dominant: bool = False
     percent: bool = False           # le produit est stocké en fraction 0-1
+    style_min: float | None = None  # minimum du style GeoManager, s'il n'est pas le code sec
 
     @property
     def name(self) -> str:
@@ -133,8 +149,8 @@ SINGLE_TEXT = {"categorie_AN": "Probabilité de la catégorie au-dessus de la no
                "depassement_median": "Probabilité de dépasser la médiane observée"}
 
 
-def layers_of(product: str) -> list[Layer]:
-    """Les couches qu'un produit donne, avec leur codage."""
+def layers_of(product: str, scale: str = "month") -> list[Layer]:
+    """Les couches qu'un produit donne à une échelle, avec leur codage."""
     if product == "terciles":
         floor = float(maps.RCC_BINS[0])
         return [Layer(product, c, f"prob_{c}", TERCILE_TEXT[c], "%", i, floor, DRY_CODE,
@@ -155,15 +171,17 @@ def layers_of(product: str) -> list[Layer]:
     if product.startswith("depassement_"):
         threshold = product.replace("depassement_", "")
         return [Layer(product, "", product, f"Probabilité que le cumul dépasse {threshold}",
-                      "%", percent=True)]
+                      "%", dry_value=EXCEEDANCE_DRY_CODE, percent=True)]
     if product == "cumul":
         return [Layer(product, "", product, "Cumul de pluie prévu (moyenne pondérée)", "mm")]
     if product == "anomalie":
         return [Layer(product, "", product,
-                      "Anomalie du cumul prévu par rapport à la normale CHIRPS 1991–2020", "mm")]
+                      "Anomalie du cumul prévu par rapport à la normale CHIRPS 1991–2020", "mm",
+                      dry_value=(ANOMALY_MONTH_DRY_CODE if scale == "month"
+                                 else DRY_CODE_CONTINUOUS))]
     if product == "spi":
         return [Layer(product, "", product, "SPI prévu (cumul lu dans la loi gamma observée)",
-                      "1", dry_value=SPI_DRY_CODE)]
+                      "1", dry_value=SPI_DRY_CODE, style_min=SPI_STYLE_MIN)]
     return [Layer(product, "", product, product, "")]
 
 
@@ -278,12 +296,12 @@ def product_scale(layer: Layer, scale: str, variable: str = "precip"):
     return rows, (float(levels[0]), float(levels[-1]))
 
 
-#: pas de la palette de GeoManager : 255 couleurs entre le minimum et le maximum
-#: (entiers) du style, ``RasterStyle.scale_value = 254 / (max - min)``
+#: pas des seuils dans la palette de GeoManager (RasterStyle.scale_value = 254 / (max − min)) ;
+#: large_image, lui, lit la palette en 256 couleurs
 GM_STEPS = 254
 
 
-def geomanager_range(rows, dry_value, lo, hi):
+def geomanager_range(rows, dry_value, lo, hi, style_min=None):
     """
     Bornes entières du style GeoManager, et classes à y saisir.
 
@@ -317,6 +335,8 @@ def geomanager_range(rows, dry_value, lo, hi):
     if dry_value is None or dry_value >= lo:      # code sec dans l'échelle (1 sur 0–100)
         return int(np.floor(min(lo, dry_value if dry_value is not None else lo))), top, rows
     bottom = int(np.floor(dry_value))
+    if style_min is not None and dry_value <= style_min < lo:
+        return int(np.floor(style_min)), top, rows
     if min(widths) * GM_STEPS / (top - bottom) >= 1:
         return bottom, top, rows
     bottom = int(np.floor(lo))
@@ -583,7 +603,7 @@ def time_index(cfg, periods) -> pd.Index:
 
 
 SCALE_NOTE = ("geomanager_minimum et geomanager_maximum : bornes entières à saisir dans le "
-              "style GeoManager (échelle de la carte PNG), qui répartit sa palette de 255 "
+              "style GeoManager (échelle de la carte PNG), qui répartit sa palette de 256 "
               "couleurs entre elles et ramène les valeurs au-delà à la première ou à la "
               "dernière couleur ; data_min et data_max : valeurs de la couche, codes exclus")
 
@@ -689,13 +709,13 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
 
     dry_stack = xr.concat(dries, dim=index).transpose("time", "latitude", "longitude")
     written = []
-    for layer in layers_of(product):
+    for layer in layers_of(product, scale):
         stack = xr.concat([encode(layer, f, d) for f, d in zip(fields, dries)], dim=index)
         coded = dry_stack.values.copy()
         if layer.dominant:
             coded |= stack.values == NO_DOMINANT
         rows, (lo, hi) = product_scale(layer, scale, variable)
-        vmin, vmax, rows = geomanager_range(rows, layer.dry_value, lo, hi)
+        vmin, vmax, rows = geomanager_range(rows, layer.dry_value, lo, hi, layer.style_min)
         if lo is not None and layer.dry_value < lo:
             clash = int(((stack.values <= layer.dry_value + 1) & ~coded).sum())
             if clash:

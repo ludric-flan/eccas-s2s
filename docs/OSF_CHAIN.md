@@ -325,17 +325,22 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   run `multimodel` (modèles, poids, méthodes par modèle, masque sec, provenance) et ajoutent les
   dates des périodes, le codage, les valeurs réelles (`data_min`, `data_max`) et les classes de
   couleur de la carte PNG (`geomanager_style`). `geomanager_minimum` et `geomanager_maximum` sont
-  les bornes **entières** à saisir dans le style : GeoManager répartit sa palette de 255 couleurs
-  entre elles et ramène les valeurs au-delà à la première ou à la dernière couleur. Le code sec
-  −999 reste dans l'échelle tant que chaque classe garde une couleur (anomalie, cumul,
-  dépassements) ; sinon le minimum est le bas de l'échelle de la carte et le −999, en dessous,
-  prend la première couleur, celle de la saison sèche (scores, −1 à 1). Le **SPI déterministe**
-  code sa saison sèche **−10** (style −10 à 3) : avec −999, large_image (qui colore les tuiles
-  de GeoManager : `palette[floor((v − min)/(max − min) × 256)]`) mettait tout le SPI dans la
-  dernière couleur, et la carte n'affichait que le masque sec et « > 3 » (11/12/2026). Les
-  probabilités vont de 0 à 100, les catégories dominantes de 0 à 300. Les tests simulent la
-  palette exacte de GeoManager (`geomanager_palette`, `geomanager_colour`) ; l'anomalie mensuelle
-  et les dépassements, à −999, y perdent encore des classes (tests marqués, décision en attente). Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
+  les bornes **entières** à saisir dans le style. GeoManager colore ses tuiles avec large_image :
+  `palette[floor((v − min)/(max − min) × 256)]`, la palette de 256 couleurs étant construite par
+  `RasterStyle.get_custom_palette` sur un pas de 254 ; les valeurs au-delà des bornes prennent la
+  première ou la dernière couleur. Un code sec loin de l'échelle écrase donc les classes : avec
+  −999, tout le SPI tombait dans la dernière couleur (la carte n'affichait que le masque sec et
+  « > 3 », 11/12/2026). Codes secs retenus, près de l'échelle de chaque carte : **SPI −10**
+  (style −4 à 3, le −10 en dessous prend la première couleur, grise), **dépassements d'un seuil
+  en mm −10** (style −10 à 100), **anomalie mensuelle −300** (style −300 à 125 ; anomalies
+  prévues ≥ −190 mm), 1 pour les probabilités (0 à 100) et les catégories dominantes (0 à 300) ;
+  l'anomalie saisonnière, le cumul et les scores gardent −999 (scores : style −1 à 1, le −999 pris
+  par la première couleur). Le maximum dépasse le haut de l'échelle d'une classe quand la classe
+  « > haut » a sa propre couleur. Les tests simulent la palette exacte (`geomanager_palette`,
+  `geomanager_colour`) : sur les couches de prévision 202611, 1,9 % des mailles changent de
+  classe (bords de classe) ; il reste 12,9 % pour l'anomalie saisonnière et 8,1 % pour le cumul
+  mensuel, à −999.
+  Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
   aux fichiers du script. **Toutes les cartes ont leur couche** : la part du total annuel (sans
   masque sec, produit climatologique) et chaque carte de skill — modèles bruts et calibrés
   (méthode recommandée), gains, multi-modèle —, un fichier par métrique (par catégorie s'il y

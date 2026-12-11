@@ -64,12 +64,14 @@ def test_dry_season_and_floor_codes():
     assert values[0, 0] == gx.DRY_CODE and np.isnan(values[0, 2])   # 15 % < 35 %
     exceed = gx.layers_of("depassement_300mm")[0]
     values = gx.encode(exceed, single, dry).values
-    assert values[0, 0] == gx.DRY_CODE_CONTINUOUS and values[0, 2] == pytest.approx(15)
+    assert values[0, 0] == gx.EXCEEDANCE_DRY_CODE == -10 and values[0, 2] == pytest.approx(15)
     anomaly = gx.layers_of("anomalie")[0]
     field = xr.DataArray([[-5.0, 1.0, 20.0], [0.0, 3.0, -40.0]], dims=("latitude", "longitude"),
                          coords=GRID)
     values = gx.encode(anomaly, field, dry).values
-    assert values[0, 0] == gx.DRY_CODE_CONTINUOUS and values[0, 1] == 1.0
+    assert values[0, 0] == gx.ANOMALY_MONTH_DRY_CODE == -300 and values[0, 1] == 1.0
+    seasonal = gx.layers_of("anomalie", "season")[0]
+    assert gx.encode(seasonal, field, dry).values[0, 0] == gx.DRY_CODE_CONTINUOUS
 
 
 def test_spi_dominant_compares_with_16_68_16():
@@ -93,7 +95,7 @@ def test_style_classes_match_the_user_style():
     dominant = gx.style_classes(terciles[3], "season")
     assert dominant[1][0] == 12 and dominant[2][2] == "BN 38–50 %"
     assert [r[0] for r in dominant[-6:]] == [250, 260, 270, 280, 290, 300]
-    anomaly = gx.style_classes(gx.layers_of("anomalie")[0], "season")
+    anomaly = gx.style_classes(gx.layers_of("anomalie", "season")[0], "season")
     assert anomaly[0][0] == gx.DRY_CODE_CONTINUOUS + 1 and anomaly[-1][0] is None
     assert "reste" in gx.style_text(anomaly)
 
@@ -171,24 +173,16 @@ def _class_midpoints(rows, vmin):
     return out
 
 
-_NARROW = pytest.mark.xfail(strict=True, reason=(
-    "code sec −999 : les classes de 10 mm (anomalie mensuelle) et de 5 % (dépassements) "
-    "n'ont que 1 à 2 des 256 couleurs de GeoManager, et son décalage 254/256 les pousse "
-    "dans la classe suivante — décision en attente"))
-CASES = [pytest.param(p, s, marks=_NARROW) if (p, s) in {("anomalie", "month"),
-                                                         ("depassement_300mm", "month"),
-                                                         ("depassement_300mm", "season")}
-         else (p, s)
-         for p in ["spi", "anomalie", "cumul", "depassement_300mm", "terciles", "spi_classes",
-                   "categorie_AN"] for s in ["month", "season"]]
+CASES = [(p, s) for p in ["spi", "anomalie", "cumul", "depassement_300mm", "terciles",
+                          "spi_classes", "categorie_AN"] for s in ["month", "season"]]
 
 
 @pytest.mark.parametrize("product,scale", CASES)
 def test_every_class_keeps_its_colour_in_geomanager(product, scale):
     """GeoManager spreads 255 colours between the integer min and max of its style."""
-    for layer in gx.layers_of(product):
+    for layer in gx.layers_of(product, scale):
         rows, (lo, hi) = gx.product_scale(layer, scale)
-        vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi)
+        vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi, layer.style_min)
         assert isinstance(vmin, int) and isinstance(vmax, int)
         assert gx.geomanager_colour([layer.dry_value], rows, vmin, vmax) == [gx.DRY_COLOR]
         for value, colour in _class_midpoints(rows, vmin):
@@ -202,16 +196,18 @@ def test_spi_dry_code_close_to_its_scale():
     spi = gx.layers_of("spi")[0]
     assert spi.dry_value == gx.SPI_DRY_CODE == -10
     rows, (lo, hi) = gx.product_scale(spi, "season")
-    vmin, vmax, rows = gx.geomanager_range(rows, spi.dry_value, lo, hi)
-    assert (vmin, vmax) == (-10, 3)
-    colours = gx.geomanager_colour([-10, -2.75, -1.25, -0.4, 0.0, 0.4, 1.25, 2.75], rows,
-                                   vmin, vmax)
-    expected = [gx.DRY_COLOR] + [gx.geomanager_colour([v], rows, -10, 3)[0]
-                                 for v in (-2.75, -1.25, -0.4, 0.0, 0.4, 1.25, 2.75)]
-    assert colours == expected and len(set(colours)) == 8      # 8 classes distinctes
+    vmin, vmax, rows = gx.geomanager_range(rows, spi.dry_value, lo, hi, spi.style_min)
+    assert (vmin, vmax) == (-4, 3)
+    assert gx.geomanager_colour([-10], rows, vmin, vmax) == [gx.DRY_COLOR]   # −10 ramené au gris
+    sample = np.linspace(-2.99, 2.99, 2000)
+    expected = [next(c for b, c, _ in rows[1:] if b is None or v <= b) for v in sample]
+
+    def share_right(vmin):
+        return np.mean(np.array(gx.geomanager_colour(sample, rows, vmin, 3)) ==
+                       np.array(expected))
+    assert share_right(-4) > 0.95 > 0.90 > share_right(-10)
     # the old setting: min −999, every SPI value in the last colour
-    old = gx.geomanager_colour([-1.5, 0.0, 1.0], rows, -999, 3)
-    assert len(set(old)) == 1
+    assert len(set(gx.geomanager_colour([-1.5, 0.0, 1.0], rows, -999, 3))) == 1
 
 
 def test_score_scale_keeps_the_classes():
@@ -221,3 +217,24 @@ def test_score_scale_keeps_the_classes():
     assert gx.geomanager_colour([gx.SCORE_DRY_CODE], rows, vmin, vmax) == [gx.DRY_COLOR]
     for value, colour in _class_midpoints(rows, vmin):
         assert gx.geomanager_colour([value], rows, vmin, vmax) == [colour]
+
+
+def test_monthly_anomaly_and_exceedance_codes_close_to_their_scale():
+    """With −999, a −45 mm anomaly showed as −40 to −30 mm and 2.5 % as 5–10 % (11/12/2026)."""
+    cases = [("anomalie", "month", (-300, 125), [-120.0, -45.0, -25.0, 0.0, 35.0, 90.0]),
+             ("depassement_300mm", "month", (-10, 100), [2.5, 12.5, 47.5, 97.5]),
+             ("depassement_600mm", "season", (-10, 100), [2.5, 52.5])]
+    for product, scale, bounds, values in cases:
+        layer = gx.layers_of(product, scale)[0]
+        rows, (lo, hi) = gx.product_scale(layer, scale)
+        vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi)
+        assert (vmin, vmax) == bounds
+        old_min = int(gx.DRY_CODE_CONTINUOUS)
+        old_rows = [(old_min + 1, gx.DRY_COLOR, "Saison sèche")] + rows[1:]
+        new = gx.geomanager_colour(values, rows, vmin, vmax)
+        old = gx.geomanager_colour(values, old_rows, old_min, vmax)
+        expected = []
+        for v in values:                       # classe de la valeur, sans palette
+            expected.append(next(c for b, c, _ in rows[1:] if b is None or v <= b))
+        assert new == expected
+        assert old != expected                 # l'ancien codage décalait des classes
