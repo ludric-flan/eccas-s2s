@@ -147,3 +147,64 @@ def test_layers_go_under_one_cycle_folder(tmp_path):
     assert gx.geomanager_dir(cfg) == root / "forecast"
     assert gx.share_root(cfg) == root / "seasonal_share"
     assert gx.skill_root(cfg) == root / "skill"
+
+
+def _class_midpoints(rows, vmin):
+    """Une valeur au milieu de chaque classe colorée (ligne sèche exclue)."""
+    bounds = [r[0] for r in rows[1:]]
+    out, low = [], None
+    for i, (bound, colour, _) in enumerate(rows[1:]):
+        if bound is None:                  # classe « > borne » : une demi-classe au-dessus
+            prev = [b for b in bounds if b is not None]
+            out.append((low + (prev[-1] - prev[-2]) / 2, colour))
+            continue
+        if low is None:                    # classe « < borne » : une demi-classe en dessous
+            nxt = next((b for b in bounds[i + 1:] if b is not None), bound + 1)
+            lo = max(vmin, bound - (nxt - bound))
+        else:
+            lo = low
+        if i == 0 and bound <= vmin:
+            low = bound
+            continue
+        out.append(((lo + bound) / 2, colour))
+        low = bound
+    return out
+
+
+@pytest.mark.parametrize("product", ["spi", "anomalie", "cumul", "depassement_300mm",
+                                     "terciles", "spi_classes", "categorie_AN"])
+@pytest.mark.parametrize("scale", ["month", "season"])
+def test_every_class_keeps_its_colour_in_geomanager(product, scale):
+    """GeoManager spreads 255 colours between the integer min and max of its style."""
+    for layer in gx.layers_of(product):
+        rows, (lo, hi) = gx.product_scale(layer, scale)
+        vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi)
+        assert isinstance(vmin, int) and isinstance(vmax, int)
+        assert gx.geomanager_colour([layer.dry_value], rows, vmin, vmax) == [gx.DRY_COLOR]
+        for value, colour in _class_midpoints(rows, vmin):
+            if layer.dominant and value < gx.NO_DOMINANT + 2:
+                continue
+            assert gx.geomanager_colour([value], rows, vmin, vmax) == [colour], (layer, value)
+
+
+def test_spi_scale_is_minus_3_to_3_with_dry_code_kept():
+    spi = gx.layers_of("spi")[0]
+    assert spi.dry_value == -999
+    rows, (lo, hi) = gx.product_scale(spi, "season")
+    vmin, vmax, rows = gx.geomanager_range(rows, spi.dry_value, lo, hi)
+    assert (vmin, vmax) == (-3, 3)
+    assert all(not r[2].startswith("<") for r in rows)      # « < −3 » tomberait sur le gris
+    anomaly = gx.layers_of("anomalie")[0]
+    rows, (lo, hi) = gx.product_scale(anomaly, "month")
+    # −999 kept: 10 mm classes still get 2 colours; the max goes one class above
+    # 100 mm so that « > 100 mm » keeps its own colour
+    assert gx.geomanager_range(rows, anomaly.dry_value, lo, hi)[:2] == (-999, 125)
+
+
+def test_score_scale_keeps_the_classes():
+    rows, (lo, hi) = gx.score_scale("rpss", "precip", np.array([0.1, -0.2]), gain=False)
+    vmin, vmax, rows = gx.geomanager_range(rows, gx.SCORE_DRY_CODE, lo, hi)
+    assert (vmin, vmax) == (-1, 1)
+    assert gx.geomanager_colour([gx.SCORE_DRY_CODE], rows, vmin, vmax) == [gx.DRY_COLOR]
+    for value, colour in _class_midpoints(rows, vmin):
+        assert gx.geomanager_colour([value], rows, vmin, vmax) == [colour]

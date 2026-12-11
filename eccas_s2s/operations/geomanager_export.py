@@ -222,6 +222,11 @@ def style_classes(layer: Layer, scale: str, variable: str = "precip") -> list[tu
     Une borne ``None`` est la couleur « du reste des valeurs » du style. La
     première ligne est la saison sèche, au code de la couche.
     """
+    return product_scale(layer, scale, variable)[0]
+
+
+def product_scale(layer: Layer, scale: str, variable: str = "precip"):
+    """Classes de la carte PNG et bornes ``(bas, haut)`` de son échelle."""
     dry = (layer.dry_value + 1, DRY_COLOR, "Saison sèche")
     if layer.product in ("terciles", "spi_classes"):
         spi = layer.product == "spi_classes"
@@ -239,12 +244,12 @@ def style_classes(layer: Layer, scale: str, variable: str = "precip") -> list[tu
             return out
 
         if not layer.dominant:
-            return [dry] + bands(TERCILE_CODES[layer.category])
+            return [dry] + bands(TERCILE_CODES[layer.category]), (0.0, 100.0)
         rows = [dry, (NO_DOMINANT + 2, NO_DOMINANT_COLOR, "Pas de catégorie dominante")]
         for i, (code, name) in enumerate(zip(TERCILE_CODES, names)):
             first = TERCILE_DOMINANT_HIGH if not spi else None
             rows += bands(code, CODE_OFFSET[i], f"{code if not spi else name} ", first)
-        return rows
+        return rows, (0.0, CODE_OFFSET[-1] + 100.0)
 
     style = maps.product_style(layer.product, scale, variable)
     cmap, norm = maps._product_norm(style)
@@ -252,9 +257,9 @@ def style_classes(layer: Layer, scale: str, variable: str = "precip") -> list[tu
     if layer.product.startswith("depassement_") and layer.product != "depassement_median":
         edges = list(range(0, 101, 5))
         return [dry] + [(hi, _hex(cmap(norm(lo + 2.5))), f"{lo}–{hi} %")
-                        for lo, hi in zip(edges[:-1], edges[1:])]
+                        for lo, hi in zip(edges[:-1], edges[1:])], (0.0, 100.0)
     if not levels:
-        return [dry]
+        return [dry], (None, None)
     rows = [dry]
     if layer.floor is None and style.get("extend") in ("both", "min"):
         rows.append((levels[0], _hex(cmap.get_under()), f"< {_g(levels[0])}"))
@@ -263,7 +268,78 @@ def style_classes(layer: Layer, scale: str, variable: str = "precip") -> list[tu
         rows.append((hi, _hex(cmap(norm(0.5 * (lo + hi)))), f"{_g(lo)}–{_g(hi)}{unit}"))
     if style.get("extend") in ("both", "max"):
         rows.append((None, _hex(cmap.get_over()), f"> {_g(levels[-1])}{unit}"))
-    return rows
+    if layer.percent:
+        return rows, (0.0, 100.0)
+    return rows, (float(levels[0]), float(levels[-1]))
+
+
+#: pas de la palette de GeoManager : 255 couleurs entre le minimum et le maximum
+#: (entiers) du style, ``RasterStyle.scale_value = 254 / (max - min)``
+GM_STEPS = 254
+
+
+def geomanager_range(rows, dry_value, lo, hi):
+    """
+    Bornes entières du style GeoManager, et classes à y saisir.
+
+    GeoManager répartit sa palette entre le minimum et le maximum du style et
+    ramène les valeurs au-delà à la première ou à la dernière couleur. Le code
+    sec −999 reste dans l'échelle tant que chaque classe garde au moins une
+    couleur ; sinon (SPI de −3 à 3, scores de −1 à 1) le minimum est le bas de
+    l'échelle de la carte : le code sec, en dessous, prend la première couleur,
+    celle de la saison sèche, et la classe « < bas » disparaît. Le maximum
+    dépasse le haut de l'échelle d'une classe quand la classe « > haut » a sa
+    propre couleur.
+    """
+    if lo is None or hi is None:
+        return None, None, rows
+    if not any(r[0] is None for r in rows):
+        # GeoManager paints what lies above the last class with its « rest » colour
+        # (red by default): the PNG gives it the colour of the last class
+        last = next(r for r in reversed(rows) if r[0] is not None)
+        rows = list(rows) + [(None, last[1], f"> {_g(last[0])}")]
+    head = 1 if dry_value is not None else 0       # ligne de la saison sèche
+    bounds = [r[0] for r in rows[head:] if r[0] is not None]
+    edges = sorted({float(lo), *[float(b) for b in bounds if lo <= b <= hi]})
+    widths = [b - a for a, b in zip(edges[:-1], edges[1:])] or [hi - lo]
+    # values above the maximum take the colour of the last class: the « > haut »
+    # class (colour of the rest) keeps its colour only if the maximum lies above
+    rest = next((r for r in rows if r[0] is None), None)
+    last = next((r for r in reversed(rows) if r[0] is not None), None)
+    top = int(np.ceil(hi))
+    if rest is not None and last is not None and rest[1].lower() != last[1].lower():
+        top = int(np.ceil(hi + widths[-1]))
+    if dry_value is None or dry_value >= lo:      # code sec dans l'échelle (1 sur 0–100)
+        return int(np.floor(min(lo, dry_value if dry_value is not None else lo))), top, rows
+    bottom = int(np.floor(dry_value))
+    if min(widths) * GM_STEPS / (top - bottom) >= 1:
+        return bottom, top, rows
+    bottom = int(np.floor(lo))
+    kept = rows[:head] + [r for r in rows[head:] if r[0] is None or r[0] > bottom]
+    return bottom, top, kept
+
+
+def geomanager_colour(values, rows, vmin, vmax, rest=None):
+    """
+    Couleur que GeoManager donne à des valeurs (``RasterStyle.get_color_for_index``) :
+    sert aux contrôles, pour s'assurer que chaque classe de la carte garde sa couleur.
+    """
+    scale = GM_STEPS / (vmax - vmin)
+    thresholds = [r[0] for r in rows if r[0] is not None]
+    colours = [r[1] for r in rows if r[0] is not None]
+    rest = rest or next((r[1] for r in rows if r[0] is None), "#ff0000")
+    out = []
+    for v in np.atleast_1d(values):
+        index = int(round(min(max((float(v) - vmin) * scale, 0), GM_STEPS)))
+        colour = rest
+        for i, t in enumerate(thresholds):
+            top = min(max((t - vmin) * scale, 0), GM_STEPS)
+            low = None if i == 0 else min(max((thresholds[i - 1] - vmin) * scale, 0), GM_STEPS)
+            if (low is None and index <= top) or (low is not None and low < index <= top):
+                colour = colours[i]
+                break
+        out.append(colour)
+    return out
 
 
 def style_text(rows) -> str:
@@ -480,14 +556,25 @@ def time_index(cfg, periods) -> pd.Index:
     return pd.Index(np.array(starts, dtype="datetime64[ns]"), name="time")
 
 
-def value_attrs(values: np.ndarray, coded: np.ndarray) -> dict:
-    """Plages à reporter dans le style : avec les codes, puis sans."""
-    finite = np.isfinite(values)
-    data = values[finite & ~coded]
-    return {"geomanager_minimum": float(values[finite].min()) if finite.any() else NODATA,
-            "geomanager_maximum": float(values[finite].max()) if finite.any() else NODATA,
-            "data_min": float(data.min()) if data.size else NODATA,
-            "data_max": float(data.max()) if data.size else NODATA}
+SCALE_NOTE = ("geomanager_minimum et geomanager_maximum : bornes entières à saisir dans le "
+              "style GeoManager (échelle de la carte PNG), qui répartit sa palette de 255 "
+              "couleurs entre elles et ramène les valeurs au-delà à la première ou à la "
+              "dernière couleur ; data_min et data_max : valeurs de la couche, codes exclus")
+
+
+def value_attrs(values: np.ndarray, coded: np.ndarray, vmin=None, vmax=None) -> dict:
+    """Bornes du style GeoManager et valeurs réelles de la couche, codes exclus."""
+    data = values[np.isfinite(values) & ~coded]
+    if vmin is None or vmax is None:              # pas d'échelle fixe : celle des données
+        vmin = int(np.floor(data.min())) if data.size else 0
+        vmax = int(np.ceil(data.max())) if data.size else 1
+    out = {"geomanager_minimum": int(vmin), "geomanager_maximum": int(max(vmax, vmin + 1)),
+           "geomanager_scale_note": SCALE_NOTE, "n_valid_values": int(data.size)}
+    if data.size:
+        below = int((data < vmin).sum())
+        out.update(data_min=float(data.min()), data_max=float(data.max()),
+                   n_values_below_scale=below)
+    return out
 
 
 def resolve_check(ctx, check):
@@ -581,7 +668,9 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
         coded = dry_stack.values.copy()
         if layer.dominant:
             coded |= stack.values == NO_DOMINANT
-        stats = value_attrs(stack.values, coded)
+        rows, (lo, hi) = product_scale(layer, scale, variable)
+        vmin, vmax, rows = geomanager_range(rows, layer.dry_value, lo, hi)
+        stats = value_attrs(stack.values, coded, vmin, vmax)
         da = _finalise(stack, layer.variable)
         da.attrs = {"long_name": layer.description, "units": layer.units}
         encoding_text = (f"{_g(layer.dry_value)} = saison sèche ; vide (-9999) = hors CEEAC"
@@ -602,7 +691,7 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
                  "dry_season_value": layer.dry_value,
                  "display_floor_pct": layer.floor if layer.floor is not None else "aucun",
                  **stats,
-                 "geomanager_style": style_text(style_classes(layer, scale, variable)),
+                 "geomanager_style": style_text(rows),
                  "geomanager_style_format": STYLE_FORMAT}
         if layer.dominant and product == "terciles":
             attrs["dominance_rule"] = (
@@ -637,7 +726,6 @@ def export_share(cfg, ctx, variable: str, scale: str, folder: Path, check=True) 
         return []
     index = time_index(cfg, periods)
     stack = xr.concat(fields, dim=index).astype("float32")
-    stats = value_attrs(stack.values, np.zeros(stack.shape, dtype=bool))
     da = _finalise(stack, "seasonal_share")
     da.attrs = {"long_name": "Part du total annuel normal apportée par la période", "units": "%"}
     style = maps.product_style("seasonal_share", scale, variable)
@@ -647,6 +735,8 @@ def export_share(cfg, ctx, variable: str, scale: str, folder: Path, check=True) 
     rows += [(hi, _hex(cmap(norm(0.5 * (lo + hi)))), f"{_g(lo)}–{_g(hi)} %")
              for lo, hi in zip(levels[:-1], levels[1:])]
     rows.append((None, _hex(cmap.get_over()), f"> {_g(levels[-1])} %"))
+    vmin, vmax, rows = geomanager_range(rows, None, float(levels[0]), float(levels[-1]))
+    stats = value_attrs(stack.values, np.zeros(stack.shape, dtype=bool), min(vmin, 0), vmax)
     attrs = {
         "title": (f"CAPC-AC — part du total annuel normal, {SCALE_FR.get(scale, scale)}, "
                   f"cycle {cfg.cycle_id}"),
@@ -702,16 +792,22 @@ CATEGORY_FR = {"BN": "en dessous de la normale", "NN": "proche de la normale",
 
 def score_classes(metric: str, variable: str, values: np.ndarray, gain: bool) -> list[tuple]:
     """Classes de couleur d'une carte de score, comme ``map_score`` les dessine."""
+    return score_scale(metric, variable, values, gain)[0]
+
+
+def score_scale(metric: str, variable: str, values: np.ndarray, gain: bool):
+    """Classes d'une carte de score et bornes ``(bas, haut)`` de son échelle."""
     style = maps.gain_style(metric) if gain else maps.style_of(metric, variable)
     dry = (SCORE_DRY_CODE + 1, DRY_COLOR, "Saison sèche (hachurée sur la carte)")
     if style.get("colors") and style.get("levels"):
         levels, colours = style["levels"], style["colors"]
-        return [dry] + [(hi, _hex(c), f"{_g(lo)} à {_g(hi)}")
-                        for lo, hi, c in zip(levels[:-1], levels[1:], colours)]
+        return ([dry] + [(hi, _hex(c), f"{_g(lo)} à {_g(hi)}")
+                         for lo, hi, c in zip(levels[:-1], levels[1:], colours)],
+                (float(levels[0]), float(levels[-1])))
     field = xr.DataArray(values)
     cmap, norm, _ = maps._discrete(style, field)
     if norm is None:
-        return [dry]
+        return [dry], (None, None)
     if hasattr(norm, "boundaries"):
         edges = list(norm.boundaries)
     else:                                   # échelle symétrique autour de zéro
@@ -722,7 +818,7 @@ def score_classes(metric: str, variable: str, values: np.ndarray, gain: bool) ->
         rows.append((hi, _hex(cmap(norm(0.5 * (lo + hi)))), f"{lo:.3g} à {hi:.3g}"))
     rows.append((None, _hex(cmap.get_over() if hasattr(norm, "boundaries") else cmap(1.0)),
                  f"> {edges[-1]:.3g}"))
-    return rows
+    return rows, (float(edges[0]), float(edges[-1]))
 
 
 def export_score(cfg, ctx, path: Path, out_dir: Path, *, system: str, model: str,
@@ -766,7 +862,6 @@ def export_score(cfg, ctx, path: Path, out_dir: Path, *, system: str, model: str
             layers.append(xr.where(dry, SCORE_DRY_CODE, values))
         stack = xr.concat(layers, dim=index).astype("float32")
         coded = np.stack(dries)
-        stats = value_attrs(stack.values, coded)
         clash = int(((stack.values <= SCORE_DRY_CODE + 1) & ~coded).sum())
         if clash:
             ctx.warn(f"{path} : {clash} valeur(s) ≤ {SCORE_DRY_CODE + 1:g}, confondues avec le "
@@ -777,8 +872,10 @@ def export_score(cfg, ctx, path: Path, out_dir: Path, *, system: str, model: str
         da_out.attrs = {"long_name": (("gain calibré − brut, " if gain else "") + title
                                       + (f", catégorie {cat}" if cat else "")),
                         "units": var_attrs.get("units", "1")}
-        rows = score_classes(metric if gain else metric.replace("gain_", ""), variable,
-                             stack.values[np.isfinite(stack.values) & ~coded], gain)
+        rows, (lo, hi) = score_scale(metric if gain else metric.replace("gain_", ""), variable,
+                                     stack.values[np.isfinite(stack.values) & ~coded], gain)
+        vmin, vmax, rows = geomanager_range(rows, SCORE_DRY_CODE, lo, hi)
+        stats = value_attrs(stack.values, coded, vmin, vmax)
         attrs = {
             "title": (f"CAPC-AC — skill {SKILL_KIND_FR.get(kind, kind)}"
                       f" de {model_label or model}, {product_label or product}, {title}, "

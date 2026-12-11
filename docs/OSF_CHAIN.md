@@ -323,8 +323,15 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   `plot_tercile_summary`, codes p, 100 + p, 200 + p, 10 = aucune) ; classes SPI : sec, normal,
   humide et classe dominante (règle D56, même codage). Les attributs globaux reprennent ceux du
   run `multimodel` (modèles, poids, méthodes par modèle, masque sec, provenance) et ajoutent les
-  dates des périodes, le codage, les valeurs min/max et les classes de couleur de la carte PNG
-  (`geomanager_style`). Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
+  dates des périodes, le codage, les valeurs réelles (`data_min`, `data_max`) et les classes de
+  couleur de la carte PNG (`geomanager_style`). `geomanager_minimum` et `geomanager_maximum` sont
+  les bornes **entières** à saisir dans le style : GeoManager répartit sa palette de 255 couleurs
+  entre elles et ramène les valeurs au-delà à la première ou à la dernière couleur. Le code sec
+  −999 reste dans l'échelle tant que chaque classe garde une couleur (anomalie, cumul,
+  dépassements) ; sinon le minimum est le bas de l'échelle de la carte et le −999, en dessous,
+  prend la première couleur, celle de la saison sèche : **SPI −3 à 3**, scores −1 à 1 (corrigé
+  le 11/12/2026 : le minimum −999 et le maximum des données écrasaient l'échelle du SPI sur deux
+  couleurs). Les probabilités vont de 0 à 100, les catégories dominantes de 0 à 300. Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
   aux fichiers du script. **Toutes les cartes ont leur couche** : la part du total annuel (sans
   masque sec, produit climatologique) et chaque carte de skill — modèles bruts et calibrés
   (méthode recommandée), gains, multi-modèle —, un fichier par métrique (par catégorie s'il y
