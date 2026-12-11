@@ -75,6 +75,11 @@ NODATA = -9999.0
 DRY_CODE = 1.0
 #: saison sèche dans un champ continu, où 1 serait une valeur possible
 DRY_CODE_CONTINUOUS = -999.0
+#: saison sèche du SPI déterministe : près de son échelle (−3 à 3), pour que
+#: GeoManager, qui répartit 256 couleurs entre le minimum et le maximum de son
+#: style, garde les classes de 0,25 (avec −999, tout le SPI tombait dans la
+#: dernière couleur)
+SPI_DRY_CODE = -10.0
 #: aucune catégorie dominante
 NO_DOMINANT = 10.0
 DRY_COLOR = "#BEBEBE"
@@ -158,7 +163,7 @@ def layers_of(product: str) -> list[Layer]:
                       "Anomalie du cumul prévu par rapport à la normale CHIRPS 1991–2020", "mm")]
     if product == "spi":
         return [Layer(product, "", product, "SPI prévu (cumul lu dans la loi gamma observée)",
-                      "1")]
+                      "1", dry_value=SPI_DRY_CODE)]
     return [Layer(product, "", product, product, "")]
 
 
@@ -319,26 +324,47 @@ def geomanager_range(rows, dry_value, lo, hi):
     return bottom, top, kept
 
 
-def geomanager_colour(values, rows, vmin, vmax, rest=None):
+def geomanager_palette(rows, vmin: int, vmax: int) -> list[str]:
     """
-    Couleur que GeoManager donne à des valeurs (``RasterStyle.get_color_for_index``) :
-    sert aux contrôles, pour s'assurer que chaque classe de la carte garde sa couleur.
+    Les 256 couleurs que GeoManager envoie à large_image pour un style à couleurs
+    personnalisées (``RasterStyle.get_custom_palette`` / ``get_color_for_index``).
     """
-    scale = GM_STEPS / (vmax - vmin)
     thresholds = [r[0] for r in rows if r[0] is not None]
     colours = [r[1] for r in rows if r[0] is not None]
-    rest = rest or next((r[1] for r in rows if r[0] is None), "#ff0000")
-    out = []
-    for v in np.atleast_1d(values):
-        index = int(round(min(max((float(v) - vmin) * scale, 0), GM_STEPS)))
+    rest = next((r[1] for r in rows if r[0] is None), "#ff0000")
+    top = vmax + 0.1 if vmax == vmin else vmax
+    scale, offset, clip = GM_STEPS / (top - vmin), -vmin, top - vmin
+
+    def at(value):
+        return scale * max(min(value + offset, clip), 0)
+
+    palette = []
+    for index in range(256):
         colour = rest
         for i, t in enumerate(thresholds):
-            top = min(max((t - vmin) * scale, 0), GM_STEPS)
-            low = None if i == 0 else min(max((thresholds[i - 1] - vmin) * scale, 0), GM_STEPS)
-            if (low is None and index <= top) or (low is not None and low < index <= top):
+            if i == 0 and index <= at(t):
+                colour = colours[0]
+                break
+            if i > 0 and at(thresholds[i - 1]) < index <= at(t):
                 colour = colours[i]
                 break
-        out.append(colour)
+        palette.append(colour)
+    return palette
+
+
+def geomanager_colour(values, rows, vmin: int, vmax: int) -> list[str]:
+    """
+    Couleur que GeoManager affiche pour des valeurs : la palette de 256 couleurs
+    du style, lue par large_image en ``scheme: discrete`` —
+    ``palette[floor((v − min) / (max − min) × 256)]``, bornée à 0–255. Sert aux
+    contrôles : chaque classe de la carte doit garder sa couleur.
+    """
+    palette = geomanager_palette(rows, vmin, vmax)
+    delta = (vmax - vmin) or 1
+    out = []
+    for v in np.atleast_1d(np.asarray(values, dtype=float)):
+        index = int(np.clip(np.floor((v - vmin) / delta * len(palette)), 0, len(palette) - 1))
+        out.append(palette[index])
     return out
 
 
@@ -670,6 +696,11 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
             coded |= stack.values == NO_DOMINANT
         rows, (lo, hi) = product_scale(layer, scale, variable)
         vmin, vmax, rows = geomanager_range(rows, layer.dry_value, lo, hi)
+        if lo is not None and layer.dry_value < lo:
+            clash = int(((stack.values <= layer.dry_value + 1) & ~coded).sum())
+            if clash:
+                ctx.warn(f"{kind} {scale} {scheme} {layer.name} : {clash} valeur(s) ≤ "
+                         f"{_g(layer.dry_value + 1)}, confondues avec la saison sèche")
         stats = value_attrs(stack.values, coded, vmin, vmax)
         da = _finalise(stack, layer.variable)
         da.attrs = {"long_name": layer.description, "units": layer.units}

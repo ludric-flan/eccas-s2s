@@ -329,9 +329,13 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   entre elles et ramène les valeurs au-delà à la première ou à la dernière couleur. Le code sec
   −999 reste dans l'échelle tant que chaque classe garde une couleur (anomalie, cumul,
   dépassements) ; sinon le minimum est le bas de l'échelle de la carte et le −999, en dessous,
-  prend la première couleur, celle de la saison sèche : **SPI −3 à 3**, scores −1 à 1 (corrigé
-  le 11/12/2026 : le minimum −999 et le maximum des données écrasaient l'échelle du SPI sur deux
-  couleurs). Les probabilités vont de 0 à 100, les catégories dominantes de 0 à 300. Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
+  prend la première couleur, celle de la saison sèche (scores, −1 à 1). Le **SPI déterministe**
+  code sa saison sèche **−10** (style −10 à 3) : avec −999, large_image (qui colore les tuiles
+  de GeoManager : `palette[floor((v − min)/(max − min) × 256)]`) mettait tout le SPI dans la
+  dernière couleur, et la carte n'affichait que le masque sec et « > 3 » (11/12/2026). Les
+  probabilités vont de 0 à 100, les catégories dominantes de 0 à 300. Les tests simulent la
+  palette exacte de GeoManager (`geomanager_palette`, `geomanager_colour`) ; l'anomalie mensuelle
+  et les dépassements, à −999, y perdent encore des classes (tests marqués, décision en attente). Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
   aux fichiers du script. **Toutes les cartes ont leur couche** : la part du total annuel (sans
   masque sec, produit climatologique) et chaque carte de skill — modèles bruts et calibrés
   (méthode recommandée), gains, multi-modèle —, un fichier par métrique (par catégorie s'il y
