@@ -109,6 +109,10 @@ def test_written_layer_reads_like_geomanager(tmp_path):
         assert ds.lat.values[0] > ds.lat.values[-1]
         assert list(ds.time.dt.strftime("%Y-%m-%d").values) == ["2026-11-01", "2026-12-01"]
         assert ds["prob_AN"].encoding["_FillValue"] == gx.NODATA
+    with xr.open_dataset(path, decode_times=False) as raw:
+        # whole days and no fill value, as GeoManager's country crop needs (HTTP 500 otherwise)
+        assert raw.time.dtype == np.int64 and "_FillValue" not in raw.time.encoding
+        assert list(raw.time.values) == [20758, 20788]
     if gx.gdal_reads_netcdf():
         gx.check_like_geomanager(path, "prob_AN")
         import rasterio

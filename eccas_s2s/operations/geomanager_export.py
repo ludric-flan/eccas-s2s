@@ -335,8 +335,10 @@ def write_layer(da: xr.DataArray, path: Path, attrs: dict) -> Path:
         ds[da.name].attrs["grid_mapping"] = "spatial_ref"
     encoding = {da.name: {"_FillValue": NODATA, "dtype": "float32", "zlib": True,
                           "complevel": 4},
+                # whole days, no fill value: GeoManager's country crop rewrites the
+                # file and cannot turn a NaN fill value into an integer (HTTP 500)
                 "time": {"units": "days since 1970-01-01", "calendar": "standard",
-                         "dtype": "float64"},
+                         "dtype": "int64", "_FillValue": None},
                 "lat": {"_FillValue": None}, "lon": {"_FillValue": None}}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.nc")
@@ -372,24 +374,57 @@ def check_structure(path: Path, variable: str) -> None:
 
 
 def check_like_geomanager(path: Path, variable: str) -> None:
-    """Les appels de GeoManager : lecture GDAL, puis un GeoTIFF COG par date."""
+    """
+    Les étapes de GeoManager (wmo-raf/geomanager, ``utils/raster_utils.py``) :
+    ``read_raster_info`` (GDAL puis xarray, métadonnées en JSON), la découpe au
+    pays ``clip_netcdf`` (relecture rioxarray et réécriture du netCDF), puis
+    ``convert_upload_to_geotiff`` : un GeoTIFF COG par date, sur le fichier
+    d'origine et sur le fichier découpé.
+    """
+    import json
     import rasterio
+    from shapely.geometry import box
 
     check_structure(path, variable)
     with rasterio.open(path) as raster:
         if raster.driver != "netCDF":
             raise ValueError(f"{path.name} : pilote {raster.driver}, GeoManager attend netCDF")
-    data = xr.open_dataset(path, engine="rasterio")
-    try:
-        axis = "band" if "band" in data[variable].dims else "time"
-        for i in range(data[variable].sizes[axis]):
-            layer = data[variable].isel({axis: i})
-            if not layer.rio.crs:
-                layer = layer.rio.write_crs("epsg:4326")
-            with tempfile.NamedTemporaryFile(suffix=".tif") as tif:
-                layer.rio.to_raster(tif.name, driver="COG", compress="DEFLATE")
-    finally:
-        data.close()
+        info = {"crs": raster.crs.to_dict() if raster.crs else None,
+                "bounds": tuple(raster.bounds), "bands": raster.count}
+    with xr.open_dataset(path, decode_times=True) as ds:
+        info["timestamps"] = [pd.to_datetime(t).isoformat() for t in ds["time"].data]
+    json.dumps(info)                      # GeoManager garde ces métadonnées en JSON
+
+    def to_cog(nc: str) -> None:
+        data = xr.open_dataset(nc, engine="rasterio")
+        try:
+            for i in range(len(info["timestamps"])):
+                layer = data[variable].isel(time=i)
+                if not layer.rio.crs:
+                    layer = layer.rio.write_crs("epsg:4326")
+                layer.attrs.pop("grid_mapping", None)
+                for key in [k for k in layer.attrs if k.startswith("NETCDF_")]:
+                    layer.attrs.pop(key)
+                with tempfile.NamedTemporaryFile(suffix=".tif") as tif:
+                    layer.rio.to_raster(tif.name, driver="COG", compress="DEFLATE")
+        finally:
+            data.close()
+
+    to_cog(str(path))
+    west, south, east, north = info["bounds"]
+    dx, dy = (east - west) / 10, (north - south) / 10     # pays plus petit que la couche
+    inside = box(west + dx, south + dy, east - dx, north - dy)
+    with tempfile.NamedTemporaryFile(suffix=".nc") as clipped:
+        data = xr.open_dataset(path, engine="rasterio")
+        try:
+            data.rio.write_crs("epsg:4326", inplace=True)
+            data.rio.clip([inside], "epsg:4326", drop=True).to_netcdf(clipped.name)
+        except Exception as exc:
+            raise ValueError(f"{path.name} : la découpe au pays de GeoManager échoue "
+                             f"({type(exc).__name__}: {exc})") from exc
+        finally:
+            data.close()
+        to_cog(clipped.name)
 
 
 def _now() -> str:

@@ -310,7 +310,11 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
 - **Sorties GeoManager (D58, 11/12/2026).** Chaque produit multi-modèle est aussi écrit comme
   une couche par fichier, toutes les échéances de l'échelle sur l'axe `time` (date = 1ᵉʳ jour de
   la période), sur le modèle de `preparer_terciles_capc.py` : une seule variable, `(time, lat,
-  lon)`, latitudes décroissantes, `float32`, `_FillValue` −9999, CRS EPSG:4326 (`grid_mapping`).
+  lon)`, latitudes décroissantes, `float32`, `_FillValue` −9999, CRS EPSG:4326 (`grid_mapping`),
+  temps en jours entiers (`int64`, **sans** `_FillValue`) : quand GeoManager découpe la couche au
+  pays, il la relit et la réécrit, et un `_FillValue` NaN sur le temps ne se convertit pas en
+  entier (erreur 500 à l'import, corrigée le 11/12/2026). Le contrôle de l'export rejoue les
+  étapes de GeoManager (`read_raster_info`, découpe au pays `clip_netcdf`, un COG par date).
   La saison sèche est **dans la couche** : 1 pour les probabilités montrées à partir d'un seuil
   et les cartes de catégorie dominante, −999 pour les champs continus (cumul, anomalie, SPI,
   dépassement d'un seuil en mm). Ce que la carte PNG laisse en blanc est laissé vide : terciles
