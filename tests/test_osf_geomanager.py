@@ -121,3 +121,25 @@ def test_period_files_in_lead_order(tmp_path):
     for name in ("month_m10", "month_m2", "month_m0", "notes"):
         (tmp_path / f"{name}.nc").write_text("")
     assert [p.stem for p in gx.period_files(tmp_path)] == ["month_m0", "month_m2", "month_m10"]
+
+
+def test_score_classes_fixed_and_adaptive():
+    rows = gx.score_classes("rpss", "precip", np.array([0.1, -0.2]), gain=False)
+    assert rows[0][0] == gx.SCORE_DRY_CODE + 1
+    assert [r[0] for r in rows[1:]][-1] == 1            # dernière classe du RPSS
+    adaptive = gx.score_classes("bias", "precip", np.linspace(-80, 60, 50), gain=False)
+    assert adaptive[-1][0] is None and len(adaptive) > 5  # échelle tirée du champ
+    gains = gx.score_classes("gain_rpss", "precip", np.array([0.01]), gain=True)
+    assert len(gains) > 3
+
+
+def test_layers_go_under_one_cycle_folder(tmp_path):
+    class Cfg:
+        output_root = tmp_path
+        cycle_id = "202611"
+    cfg = Cfg()
+    root = tmp_path / "geomanager" / "202611"
+    assert gx.geomanager_root(cfg) == root
+    assert gx.geomanager_dir(cfg) == root / "forecast"
+    assert gx.share_root(cfg) == root / "seasonal_share"
+    assert gx.skill_root(cfg) == root / "skill"

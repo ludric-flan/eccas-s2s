@@ -67,7 +67,14 @@ def annual_normal(cfg, variable: str, months, resolution: str = "0p25"):
 
 
 def run(config: str, variables=("precip",), scales=None, resolution: str = "0p25",
-        selection=None, figures: bool = True) -> RunContext:
+        selection=None, figures: bool = True, geomanager: bool = True) -> RunContext:
+    """
+    Share of the annual normal carried by each period, with its maps and, with
+    ``geomanager``, one GeoManager layer per scale holding every period on its
+    time axis (:mod:`eccas_s2s.operations.geomanager_export`).
+    """
+    from eccas_s2s.operations import geomanager_export as gx
+
     cfg = load_cycle(config)
     out = share_dir(cfg)
     scales = list(scales) if scales else list(cfg.scales)
@@ -82,6 +89,7 @@ def run(config: str, variables=("precip",), scales=None, resolution: str = "0p25
         ctx.record_parameter("scales", scales)
         ctx.record_parameter("resolution", resolution)
         ctx.record_parameter("normal", f"{y0}-{y1}")
+        check = gx.resolve_check(ctx, True) if geomanager else False
 
         for variable in variables:
             dekads, months = _archives(cfg, variable, resolution)
@@ -131,6 +139,9 @@ def run(config: str, variables=("precip",), scales=None, resolution: str = "0p25
                         ctx.record_output(drawn, role="seasonal_share_map", variable=variable,
                                           scale=scale, period=period.key)
                 ctx.log.info("%s %s : %d période(s)", variable, scale, len(periods))
+                if geomanager:
+                    gx.export_share(cfg, ctx, variable, scale, out / variable / scale,
+                                    check=check)
     return ctx
 
 
@@ -143,10 +154,13 @@ def main(argv=None):
     ap.add_argument("--scales", nargs="+", choices=["decade", "month", "season"])
     ap.add_argument("--resolution", default="0p25", choices=["0p25", "1p0"])
     ap.add_argument("--no-figures", action="store_true")
+    ap.add_argument("--no-geomanager", action="store_true",
+                    help="ne pas écrire les couches GeoManager")
     add_period_arguments(ap)
     args = ap.parse_args(argv)
     run(args.config, args.variables, args.scales, args.resolution,
-        selection=selected_periods(args), figures=not args.no_figures)
+        selection=selected_periods(args), figures=not args.no_figures,
+        geomanager=not args.no_geomanager)
 
 
 if __name__ == "__main__":

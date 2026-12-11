@@ -119,27 +119,125 @@ def _metrics_of(folder, deciding: str, wanted, kind: str = "raw",
     return [m for m in available if m in set(wanted)]
 
 
-def run(config: str, metrics="deciding", scales=None, variables=None, models=None,
-        systems=("c3s", "nmme", "mme"), products=None, kind: str = "raw",
-        methods=None, dry_mask: bool = True) -> RunContext:
+def selected_files(cfg, kind: str = "raw", metrics="deciding", scales=None, variables=None,
+                   models=None, systems=("c3s", "nmme", "mme"), products=None, methods=None):
     """
-    Draw the skill maps of one tree.
+    The metric files the maps of one tree are drawn from.
 
-    ``kind`` selects the tree: ``raw`` (phase P2) or ``calibrated`` (phase P3).
-    The calibrated tree carries one more level — the method — and, by default,
-    only the **recommended** method of each product is drawn, read from
-    ``registry/calibration_methods.csv``: that is the map a forecaster needs, the
-    others being available on request through ``methods``.
-
-    ``dry_mask`` hatches the dry cells of each rainfall period (see the module
-    docstring); ``False`` draws the score everywhere.
+    One selection for the PNG maps and for their GeoManager layers, so that
+    every map has its layer and no layer exists without its map. The
+    calibrated tree carries one more level — the method — and, by default,
+    only the **recommended** method of each product is kept, read from the
+    register of the cycle.
     """
-    cfg = load_cycle(config)
     # the gains live in the calibrated tree, beside the scores they compare
     tree = "calibrated" if kind == "gain" else kind
     root = skill_dir(cfg, tree)
-    word = KIND_LABEL.get(kind, KIND)
     recommended = _recommended_methods(cfg) if tree == "calibrated" else {}
+    pattern = "*/*/*/*/*" if tree == "calibrated" else "*/*/*/*"
+    folders = sorted((root / "netcdf").glob(pattern))
+    if not folders:
+        raise FileNotFoundError(f"aucun score dans {root / 'netcdf'} "
+                                "(lancer d'abord run_skill_raw.py)")
+    items = []
+    for folder in folders:
+        method = ""
+        if tree == "calibrated":
+            method, folder_product = folder.name, folder.parent
+        else:
+            folder_product = folder
+        system, model = folder_product.parent.parent.parent.name.split("_", 1)
+        scale, variable = folder_product.parent.parent.name, folder_product.parent.name
+        product = folder_product.name
+        if method:
+            wanted = (methods if methods else
+                      [recommended.get((system, model, variable, scale, product), "")])
+            if method not in set(wanted):
+                continue
+        if system not in systems or (models and model not in models):
+            continue
+        if (scales and scale not in scales) or (variables and variable not in variables):
+            continue
+        if products and product not in products:
+            continue
+        files = sorted(folder.glob("*.nc"))
+        if not files:
+            continue
+        with open_cf(files[0]) as probe:
+            deciding = probe.attrs.get("deciding", "")
+        for metric in _metrics_of(folder, deciding, metrics, kind, product):
+            path = folder / f"{metric}.nc"
+            if path.exists():
+                items.append({"path": path, "root": root, "system": system, "model": model,
+                              "scale": scale, "variable": variable, "product": product,
+                              "method": method, "metric": metric})
+    return items
+
+
+def export_layers(cfg, ctx, kind: str = "raw", metrics="deciding", scales=None, variables=None,
+                  models=None, systems=("c3s", "nmme", "mme"), products=None, methods=None,
+                  dry_mask: bool = True, check=True) -> int:
+    """GeoManager layers of the maps of a tree, without drawing them again."""
+    from eccas_s2s.operations import geomanager_export as gx
+
+    try:
+        items = selected_files(cfg, kind, metrics, scales, variables, models, systems,
+                               products, methods)
+    except FileNotFoundError as exc:
+        ctx.warn(f"couches GeoManager {kind} : {exc}")
+        return 0
+    dry = DryMasks(cfg) if dry_mask else None
+    labels: dict = {}
+    progress = ctx.progress(len(items), f"couches GeoManager des scores {kind} "
+                                        f"({', '.join(systems)})")
+    n = 0
+    for item in items:
+        progress.step()
+        n += len(_export_item(cfg, ctx, item, kind, dry, labels, check))
+    return n
+
+
+def _export_item(cfg, ctx, item, kind, dry, labels, check):
+    from eccas_s2s.operations import geomanager_export as gx
+
+    key = (item["variable"], item["scale"], item["product"])
+    if key not in labels:
+        labels[key] = _product_label(cfg, *key)
+    out_dir = (gx.skill_root(cfg) / kind / f"{item['system']}_{item['model']}"
+               / item["variable"] / item["scale"])
+    return gx.export_score(cfg, ctx, item["path"], out_dir, system=item["system"],
+                           model=item["model"], variable=item["variable"],
+                           scale=item["scale"], product=item["product"],
+                           metric=item["metric"], kind=kind, method=item["method"],
+                           model_label=_model_label(cfg, item["system"], item["model"]),
+                           product_label=labels[key], dry_masks=dry, check=check)
+
+
+def run(config: str, metrics="deciding", scales=None, variables=None, models=None,
+        systems=("c3s", "nmme", "mme"), products=None, kind: str = "raw",
+        methods=None, dry_mask: bool = True, draw: bool = True,
+        geomanager: bool = True) -> RunContext:
+    """
+    Draw the skill maps of one tree, and write their GeoManager layers.
+
+    ``kind`` selects the tree: ``raw`` (phase P2), ``calibrated`` (phase P3) or
+    ``gain`` (calibrated − raw). In the calibrated tree only the
+    **recommended** method of each product is drawn, read from
+    ``registry/calibration_methods.csv``: that is the map a forecaster needs,
+    the others being available on request through ``methods``.
+
+    ``dry_mask`` hatches the dry cells of each rainfall period (see the module
+    docstring); ``False`` draws the score everywhere. ``geomanager`` writes,
+    beside the maps, one layer per metric file with every period on its time
+    axis (:mod:`eccas_s2s.operations.geomanager_export`); ``draw=False`` writes
+    the layers only.
+    """
+    from eccas_s2s.operations import geomanager_export as gx
+
+    cfg = load_cycle(config)
+    tree = "calibrated" if kind == "gain" else kind
+    root = skill_dir(cfg, tree)
+    word = KIND_LABEL.get(kind, KIND)
     shapefile = cfg.raw["paths"]["shapefile"]
     logo = cfg.raw["paths"].get("logo")
     extent = tuple(cfg.domains["domain"]["map_extent"])
@@ -151,84 +249,72 @@ def run(config: str, metrics="deciding", scales=None, variables=None, models=Non
         ctx.record_parameter("dry_mask", (cfg.thresholds.get("precip", {}).get("dry_mask", {})
                                           .get("method", "iri")) if dry_mask else "none")
         ctx.record_parameter("metrics", metrics if isinstance(metrics, str) else list(metrics))
-        pattern = "*/*/*/*/*" if tree == "calibrated" else "*/*/*/*"
-        folders = sorted((root / "netcdf").glob(pattern))
-        if not folders:
-            raise FileNotFoundError(f"aucun score dans {root / 'netcdf'} "
-                                    "(lancer d'abord run_skill_raw.py)")
-        progress = ctx.progress(len(folders), f"cartes de skill {kind} (dossiers)")
-        for folder in folders:
+        ctx.record_parameter("draw", draw)
+        ctx.record_parameter("geomanager", geomanager)
+        check = gx.resolve_check(ctx, True) if geomanager else False
+        items = selected_files(cfg, kind, metrics, scales, variables, models, systems,
+                               products, methods)
+        progress = ctx.progress(len(items), f"cartes de skill {kind}"
+                                + (" et couches GeoManager" if geomanager else ""))
+        labels: dict = {}
+        n_maps = 0
+        for item in items:
             progress.step()
-            method = ""
-            if tree == "calibrated":
-                method, folder_product = folder.name, folder.parent
-            else:
-                folder_product = folder
-            system, model = folder_product.parent.parent.parent.name.split("_", 1)
-            scale, variable = folder_product.parent.parent.name, folder_product.parent.name
-            product = folder_product.name
-            if method:
-                wanted = (methods if methods else
-                          [recommended.get((system, model, variable, scale, product), "")])
-                if method not in set(wanted):
-                    continue
-            if system not in systems or (models and model not in models):
+            if geomanager:
+                _export_item(cfg, ctx, item, kind, dry, labels, check)
+            if not draw:
                 continue
-            if (scales and scale not in scales) or (variables and variable not in variables):
-                continue
-            if products and product not in products:
-                continue
+            system, model, method = item["system"], item["model"], item["method"]
+            variable, scale, product, metric = (item["variable"], item["scale"],
+                                                item["product"], item["metric"])
             label = _model_label(cfg, system, model)
-            with open_cf(next(iter(sorted(folder.glob("*.nc"))))) as probe:
-                deciding = probe.attrs.get("deciding", "")
-            # the label comes from the catalogue: in a CF file the global
-            # attribute `label` holds the period labels, not the product's
-            product_label = _product_label(cfg, variable, scale, product)
-
-            for metric in _metrics_of(folder, deciding, metrics, kind, product):
-                f = folder / f"{metric}.nc"
-                if not f.exists():
-                    continue
-                with open_cf(f) as ds:
-                    da = ds[metric].load()
-                    attrs = dict(ds.attrs)
-                style = gain_style(metric) if kind == "gain" else None
-                ctx.record_input(f, role="skill_netcdf")
-                branch = product if not method else f"{product}/{method}"
-                out_dir = (score_paths(root / "figures", system, model, variable, scale, branch)
-                           / metric)
-                cats = list(da["category"].values) if "category" in da.dims else [None]
-                hind = attrs.get("hindcast_period", "")
-                for key in [str(k) for k in da["period"].values]:
-                    # the title carries the period alone; its exact window is in
-                    # the netCDF and would only crowd the figure
-                    fr = str(da["label_fr"].sel(period=key).values).split(" (")[0]
-                    period_dry = (dry.of(da.sel(period=key), variable, scale, key)
-                                  if dry is not None else None)
-                    for cat in cats:
-                        field, name, extra = da.sel(period=key), key, ""
-                        if cat is not None:
-                            field = field.sel(category=cat)
-                            name = f"{key}_{cat}"
-                            extra = f" — {CATEGORY_LABEL.get(str(cat), cat)}"
-                        out = out_dir / f"{name}.png"
-                        map_score(
-                            field, metric=metric, variable=variable, shapefile=shapefile,
-                            style=style,
-                            logo=logo, extent=extent,
-                            title=(f"{label} — {VARIABLE_LABEL.get(variable, variable)} — "
-                                   f"{product_label}{extra}"
-                                   f"\n{word} {metric_title(metric.replace('gain_', ''))}"
-                                   f"{' · ' + method if method else ''} — {fr}"),
-                            subtitle=f"Init : {init}   |   Hindcast Period : {hind}",
-                            dry=period_dry, output_path=out)
-                        ctx.record_output(out, role="skill_map", system=system, model=model,
-                                          variable=variable, scale=scale, product=product,
-                                          metric=metric, period=key)
-                ctx.log.info("%s %s %s %s %s/%s : %d carte(s)", system, model, variable, scale,
-                             product, metric, da.sizes["period"] * len(cats),
-                             extra={"detail": "file"})
-        ctx.log.info("%d figure(s) écrite(s) dans %s", len(ctx.outputs), root / "figures")
+            key3 = (variable, scale, product)
+            if key3 not in labels:
+                labels[key3] = _product_label(cfg, *key3)
+            product_label = labels[key3]
+            f = item["path"]
+            with open_cf(f) as ds:
+                da = ds[metric].load()
+                attrs = dict(ds.attrs)
+            style = gain_style(metric) if kind == "gain" else None
+            ctx.record_input(f, role="skill_netcdf")
+            branch = product if not method else f"{product}/{method}"
+            out_dir = (score_paths(root / "figures", system, model, variable, scale, branch)
+                       / metric)
+            cats = list(da["category"].values) if "category" in da.dims else [None]
+            hind = attrs.get("hindcast_period", "")
+            for key in [str(k) for k in da["period"].values]:
+                fr = str(da["label_fr"].sel(period=key).values).split(" (")[0]
+                period_dry = (dry.of(da.sel(period=key), variable, scale, key)
+                              if dry is not None else None)
+                for cat in cats:
+                    field, name, extra = da.sel(period=key), key, ""
+                    if cat is not None:
+                        field = field.sel(category=cat)
+                        name = f"{key}_{cat}"
+                        extra = f" — {CATEGORY_LABEL.get(str(cat), cat)}"
+                    out = out_dir / f"{name}.png"
+                    map_score(
+                        field, metric=metric, variable=variable, shapefile=shapefile,
+                        style=style,
+                        logo=logo, extent=extent,
+                        title=(f"{label} — {VARIABLE_LABEL.get(variable, variable)} — "
+                               f"{product_label}{extra}"
+                               f"\n{word} {metric_title(metric.replace('gain_', ''))}"
+                               f"{' · ' + method if method else ''} — {fr}"),
+                        subtitle=f"Init : {init}   |   Hindcast Period : {hind}",
+                        dry=period_dry, output_path=out)
+                    n_maps += 1
+                    ctx.record_output(out, role="skill_map", system=system, model=model,
+                                      variable=variable, scale=scale, product=product,
+                                      metric=metric, period=key)
+            ctx.log.info("%s %s %s %s %s/%s : %d carte(s)", system, model, variable, scale,
+                         product, metric, da.sizes["period"] * len(cats),
+                         extra={"detail": "file"})
+        ctx.log.info("%d figure(s) écrite(s) dans %s, %d couche(s) GeoManager dans %s",
+                     n_maps, root / "figures",
+                     sum(o["role"] == "geomanager_layer" for o in ctx.outputs),
+                     gx.skill_root(cfg))
     return ctx
 
 
@@ -251,10 +337,15 @@ def main(argv=None):
                     choices=["c3s", "nmme", "mme"])
     ap.add_argument("--no-dry-mask", action="store_true",
                     help="pluie : tracer le score aussi dans les mailles du masque sec")
+    ap.add_argument("--no-geomanager", action="store_true",
+                    help="ne pas écrire les couches GeoManager des cartes")
+    ap.add_argument("--geomanager-only", action="store_true",
+                    help="écrire les couches GeoManager sans redessiner les cartes")
     args = ap.parse_args(argv)
     metrics = args.metrics[0] if len(args.metrics) == 1 else tuple(args.metrics)
     run(args.config, metrics, args.scales, args.variables, args.models, args.systems,
-        args.products, kind=args.kind, methods=args.methods, dry_mask=not args.no_dry_mask)
+        args.products, kind=args.kind, methods=args.methods, dry_mask=not args.no_dry_mask,
+        draw=not args.geomanager_only, geomanager=not args.no_geomanager)
 
 
 if __name__ == "__main__":

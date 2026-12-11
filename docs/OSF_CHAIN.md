@@ -55,8 +55,8 @@ Les cartes de scores par point de grille sont calculées en Python (`eccas_s2s.v
 | E6 · cartes de prévision multi-modèles | `python scripts/run_plot_multimodel.py --config config/cycle_202609.yaml` | P6 |
 | E6 · vérification du multi-modèle (scores, cartes, diagrammes) | `python scripts/run_skill_multimodel.py --config config/cycle_202609.yaml --periods all-seasons` | P6 |
 | E8 · produit informatif « part du total annuel » | `python scripts/run_season_share.py --config config/cycle_202609.yaml --scales season` | P6 |
-| E8 · sorties GeoManager (une couche par fichier, toutes les échéances sur `time`) | `python scripts/run_geomanager_export.py --config config/cycle_202611.yaml` | P6 |
-| | *calibré par défaut, `--kinds raw calibrated` pour les deux ; `--schemes`, `--scales`, `--products` restreignent. Le fichier est relu comme GeoManager le lit (GDAL netCDF puis COG) si le GDAL de l'environnement a le pilote netCDF, sinon sa structure seule est contrôlée.* | |
+| E8 · sorties GeoManager (une couche par fichier, toutes les échéances sur `time`) | `python scripts/run_geomanager_export.py --config config/cycle_202611.yaml --families forecast seasonal_share skill` | P6 |
+| | *prévision calibrée par défaut (`--kinds raw calibrated` pour les deux), part du total annuel, cartes de skill sans les redessiner. Les cartes de skill (`run_plot_skill_raw.py`) et la part annuelle écrivent déjà leurs couches en même temps que leurs PNG (`--no-geomanager` pour s'en passer, `--geomanager-only` pour les couches seules). Chaque fichier est relu comme GeoManager le lit : GDAL netCDF, puis un GeoTIFF COG par date.* | |
 
 Chaque étape existe aussi en notebook opérationnel (voir plus bas). Scripts et notebooks appellent la même fonction `run(...)` de `eccas_s2s/operations/`.
 
@@ -79,7 +79,7 @@ Tester une requête sans télécharger : ajouter `--dry-run`.
 | Registres **du cycle** | `OUTPUTS_OSF/registry/<YYYYMM>/{products_eligibility,models_eligibility,calibration_methods}.csv` |
 | Produits multi-modèles (netCDF et cartes) | `OUTPUTS_OSF/mme/<YYYYMM>/{raw,calibrated}/<variable>/<échelle>/<schéma>/…` et `…/figures/<variable>/<échelle>/<schéma>/<produit>/<produit>_<raw\|calibrated>_<schéma>_forecast_<période>.png` |
 | Part du total annuel | `OUTPUTS_OSF/climatology/<YYYYMM>/seasonal_share/` |
-| Sorties GeoManager | `OUTPUTS_OSF/mme/<YYYYMM>/geomanager/<raw\|calibrated>/<variable>/<échelle>/<schéma>/<produit>[_<couche>]_<échelle>_<kind>_<schéma>_<YYYYMM>.nc` |
+| Sorties GeoManager (tout le cycle) | `OUTPUTS_OSF/geomanager/<YYYYMM>/forecast/<raw\|calibrated>/<variable>/<échelle>/<schéma>/<produit>[_<couche>]_<échelle>_<kind>_<schéma>_<YYYYMM>.nc`, `…/seasonal_share/<variable>/<échelle>/seasonal_share_<échelle>_<YYYYMM>.nc`, `…/skill/<raw\|calibrated\|gain>/<système>_<modèle>/<variable>/<échelle>/<métrique>[_<cat>]_<produit>_<échelle>_<système>_<modèle>_<kind>[_<méthode>]_<YYYYMM>.nc` |
 | Prévisions émises (archive) | `ARCHIVE_OSF/<YYYY>/<MM>/<run_id>/` |
 
 ## Modules OSF (phase P0)
@@ -320,8 +320,15 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   humide et classe dominante (règle D56, même codage). Les attributs globaux reprennent ceux du
   run `multimodel` (modèles, poids, méthodes par modèle, masque sec, provenance) et ajoutent les
   dates des périodes, le codage, les valeurs min/max et les classes de couleur de la carte PNG
-  (`geomanager_style`). Module `operations/geomanager_export.py`, section 2 d'OP-09. Les
-  terciles saisonniers 202611 sont identiques, valeur pour valeur, aux fichiers du script.
+  (`geomanager_style`). Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
+  aux fichiers du script. **Toutes les cartes ont leur couche** : la part du total annuel (sans
+  masque sec, produit climatologique) et chaque carte de skill — modèles bruts et calibrés
+  (méthode recommandée), gains, multi-modèle —, un fichier par métrique (par catégorie s'il y
+  en a), toutes les périodes, la saison sèche hachurée sur la carte codée −999 dans la CEEAC.
+  Même sélection de fichiers pour les PNG et les couches (`plot_skill_raw.selected_files`).
+  Tout va sous `OUTPUTS_OSF/geomanager/<cycle>/` ; module `operations/geomanager_export.py`,
+  section 2 d'OP-09, et les étapes de cartes d'OP-07, OP-08 et OP-10. GDAL lit le netCDF grâce
+  aux greffons `libgdal-netcdf` et `libgdal-hdf5` de l'environnement.
 - **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
   d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
   `run_skill_multimodel` reprennent les scores existants du même mois quand les données

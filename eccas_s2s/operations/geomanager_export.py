@@ -1,5 +1,5 @@
 """
-Sorties GeoManager des produits multi-modèles (workflow E8).
+Sorties GeoManager : produits multi-modèles, part du total annuel et cartes de skill (E8).
 
 Les produits de l'étape ``multimodel`` sont écrits un fichier par période :
 ``mme/<cycle>/<kind>/<variable>/<échelle>/<schéma>/<produit>/season_m1.nc``. Un
@@ -33,8 +33,21 @@ Les cartes de catégorie dominante suivent les règles de leurs cartes :
   montent le plus par rapport à 16 / 68 / 16 %, montrée à partir de 20 % (sec,
   humide) ou de 75 % (normal) ; même codage.
 
-Les fichiers vont dans ``mme/<cycle>/geomanager/<kind>/<variable>/<échelle>/<schéma>/``,
-hors de l'arbre que lisent les cartes et la vérification.
+La part du total annuel et **toutes les cartes de skill** (modèles bruts et
+calibrés, gains, multi-modèle) ont aussi leur couche : les scores sont déjà un
+fichier par métrique avec toutes les périodes ; la couche y ajoute la saison
+sèche hachurée sur la carte (code −999), un fichier par catégorie s'il y en a,
+et les classes de couleur de la carte.
+
+Tout va sous ``OUTPUTS_OSF/geomanager/<cycle>/`` :
+
+* ``forecast/<kind>/<variable>/<échelle>/<schéma>/<couche>_<échelle>_<kind>_<schéma>_<cycle>.nc`` ;
+* ``seasonal_share/<variable>/<échelle>/seasonal_share_<échelle>_<cycle>.nc`` ;
+* ``skill/<raw|calibrated|gain>/<système>_<modèle>/<variable>/<échelle>/<métrique>[_<cat>]_<produit>_<échelle>_<système>_<modèle>_<kind>[_<méthode>]_<cycle>.nc``.
+
+Les cartes de skill écrivent leur couche en même temps que leur PNG
+(``plot_skill_raw.run(geomanager=True)``), la part du total annuel aussi ;
+``run(families=...)`` les écrit pour un cycle déjà tracé, sans redessiner.
 """
 from __future__ import annotations
 
@@ -379,24 +392,109 @@ def check_like_geomanager(path: Path, variable: str) -> None:
         data.close()
 
 
+def _now() -> str:
+    return pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def common_attrs(cfg, ctx, src: list[dict], periods, lat, lon) -> dict:
+    """Provenance, périodes et emprise : ce que toute couche GeoManager porte."""
+    year = cfg.init_date.year
+    starts = [p.dates(year)[0] for p in periods]
+    ends = [p.dates(year)[1] for p in periods]
+    labels = [p.label(year) for p in periods]
+    lat, lon = np.asarray(lat), np.asarray(lon)
+    return {
+        "institution": src[0].get("institution", "CAPC-AC"),
+        "creator_name": "CAPC-AC",
+        "project": "Chaîne OSF CAPC-AC (Objective Seasonal Forecast), eccas-s2s",
+        "source": src[0].get("source", ""),
+        "Conventions": "CF-1.8, ACDD-1.3",
+        "references": ("RCC Draft Framework Structure (OSF) ; masque de saison sèche IRI "
+                       "(Wilks & Godfrey 2002) ; palette RCC Climate Forecast Colormap"),
+        "product_version": f"eccas-s2s {__version__}",
+        "date_created": _now(),
+        "history": (f"{_now()} couche GeoManager écrite par eccas-s2s run {ctx.run_id} ; "
+                    "source : " + _merged([a.get("history", "") for a in src], labels)),
+        "export_run_id": ctx.run_id,
+        "export_code_commit": ctx.netcdf_attrs().get("code_commit", ""),
+        "cycle": cfg.cycle_id,
+        "cycle_init_date": src[0].get("cycle_init_date", str(cfg.init_date.date())),
+        "init_date": src[0].get("init_date", str(cfg.init_date.date())),
+        "config_file": src[0].get("config_file", ""),
+        "source_run_id": _merged([a.get("run_id", "") for a in src], labels),
+        "source_code_commit": _merged([a.get("code_commit", "") for a in src], labels),
+        "periods": " ; ".join(p.key for p in periods),
+        "period_labels": " ; ".join(labels),
+        "period_start_dates": " ; ".join(f"{d:%Y-%m-%d}" for d in starts),
+        "period_end_dates": " ; ".join(f"{d:%Y-%m-%d}" for d in ends),
+        "time_coordinate": "date = premier jour de la période (1er jour du premier mois)",
+        "time_coverage_start": f"{starts[0]:%Y-%m-%d}",
+        "time_coverage_end": f"{ends[-1]:%Y-%m-%d}",
+        "n_periods": len(periods),
+        "geospatial_lat_min": float(lat.min()), "geospatial_lat_max": float(lat.max()),
+        "geospatial_lon_min": float(lon.min()), "geospatial_lon_max": float(lon.max()),
+        "geospatial_lat_resolution": float(abs(np.diff(lat)).mean()) if lat.size > 1 else 0.0,
+        "geospatial_lon_resolution": float(abs(np.diff(lon)).mean()) if lon.size > 1 else 0.0,
+        "domain": "CEEAC (mailles hors CEEAC vides)",
+        "nodata_value": NODATA,
+    }
+
+
+def time_index(cfg, periods) -> pd.Index:
+    starts = [p.dates(cfg.init_date.year)[0] for p in periods]
+    return pd.Index(np.array(starts, dtype="datetime64[ns]"), name="time")
+
+
+def value_attrs(values: np.ndarray, coded: np.ndarray) -> dict:
+    """Plages à reporter dans le style : avec les codes, puis sans."""
+    finite = np.isfinite(values)
+    data = values[finite & ~coded]
+    return {"geomanager_minimum": float(values[finite].min()) if finite.any() else NODATA,
+            "geomanager_maximum": float(values[finite].max()) if finite.any() else NODATA,
+            "data_min": float(data.min()) if data.size else NODATA,
+            "data_max": float(data.max()) if data.size else NODATA}
+
+
+def resolve_check(ctx, check):
+    """``"gdal"`` si GDAL lit le netCDF ici, sinon un contrôle de structure (``True``)."""
+    if check and gdal_reads_netcdf():
+        return "gdal"
+    if check:
+        ctx.log.info("GDAL sans pilote netCDF dans cet environnement : contrôle de la "
+                     "structure seulement (une variable, time/lat/lon, latitudes "
+                     "décroissantes, CRS)")
+    return check
+
+
+def save_layer(ctx, da: xr.DataArray, path: Path, attrs: dict, check, **meta) -> Path:
+    """Écrit, relit comme GeoManager, enregistre dans le manifeste."""
+    attrs = {k: v for k, v in attrs.items() if v is not None}
+    write_layer(da, path, attrs)
+    if check == "gdal":
+        check_like_geomanager(path, da.name)
+    elif check:
+        check_structure(path, da.name)
+    ctx.record_output(path, role="geomanager_layer", **meta)
+    return path
+
+
+STYLE_FORMAT = ("borne supérieure de classe | couleur | libellé ; « reste » = couleur du "
+                "reste des valeurs")
+
+
+# ------------------------------------------------------- produits de prévision
 def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
-                   product: str, folder: Path, out_dir: Path, check: bool = True) -> list[Path]:
+                   product: str, folder: Path, out_dir: Path, check=True) -> list[Path]:
     """Toutes les couches d'un produit, chacune avec toutes ses périodes."""
     fields, dries, src, var_attrs, dry_attrs, periods = read_product(folder, product,
                                                                      cfg.init_date)
     if not fields:
         return []
-    year = cfg.init_date.year
-    starts = [p.dates(year)[0] for p in periods]
-    ends = [p.dates(year)[1] for p in periods]
-    labels = [p.label(year) for p in periods]
-    index = pd.Index(np.array(starts, dtype="datetime64[ns]"), name="time")
-    lat = fields[0]["latitude"].values
-    lon = fields[0]["longitude"].values
-    run_ids = [a.get("run_id", "") for a in src]
-    if len(set(run_ids)) > 1:
+    labels = [p.label(cfg.init_date.year) for p in periods]
+    index = time_index(cfg, periods)
+    if len({a.get("run_id", "") for a in src}) > 1:
         ctx.warn(f"{kind} {scale} {scheme} {product} : périodes issues de "
-                 f"{len(set(run_ids))} runs différents")
+                 f"{len({a.get('run_id', '') for a in src})} runs différents")
 
     common = {
         "title": (f"CAPC-AC — prévision multi-modèle C3S {KIND_FR.get(kind, kind)}, "
@@ -409,26 +507,8 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
                     "toutes les échéances sur l'axe du temps, pour import dans GeoManager."),
         "keywords": "prévision saisonnière, précipitations, CEEAC, C3S, multi-modèle, "
                     + product,
-        "institution": src[0].get("institution", "CAPC-AC"),
-        "creator_name": "CAPC-AC",
-        "project": "Chaîne OSF CAPC-AC (Objective Seasonal Forecast), eccas-s2s",
-        "source": src[0].get("source", ""),
-        "Conventions": "CF-1.8, ACDD-1.3",
-        "references": ("RCC Draft Framework Structure (OSF) ; masque de saison sèche IRI "
-                       "(Wilks & Godfrey 2002) ; palette RCC Climate Forecast Colormap"),
-        "product_version": f"eccas-s2s {__version__}",
-        "date_created": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "history": (f"{pd.Timestamp.now(tz='UTC'):%Y-%m-%dT%H:%M:%SZ} couche GeoManager écrite "
-                    f"par eccas-s2s run {ctx.run_id} ; source : "
-                    + _merged([a.get("history", "") for a in src], labels)),
-        "export_run_id": ctx.run_id,
-        "export_code_commit": ctx.netcdf_attrs().get("code_commit", ""),
-        "cycle": cfg.cycle_id,
-        "cycle_init_date": src[0].get("cycle_init_date", str(cfg.init_date.date())),
-        "init_date": src[0].get("init_date", str(cfg.init_date.date())),
-        "config_file": src[0].get("config_file", ""),
-        "source_run_id": _merged(run_ids, labels),
-        "source_code_commit": _merged([a.get("code_commit", "") for a in src], labels),
+        **common_attrs(cfg, ctx, src, periods, fields[0]["latitude"].values,
+                       fields[0]["longitude"].values),
         "source_files": " ; ".join(f"{folder.relative_to(cfg.output_root)}/{a['_file']}"
                                    for a in src),
         "variable": variable,
@@ -453,20 +533,6 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
         "own_climatology": int(var_attrs.get("own_climatology", 0)),
         "observed_reference": "CHIRPS v2.0, normales 1991–2020",
         "hindcast_period": "1993–2016",
-        "periods": " ; ".join(p.key for p in periods),
-        "period_labels": " ; ".join(labels),
-        "period_start_dates": " ; ".join(f"{d:%Y-%m-%d}" for d in starts),
-        "period_end_dates": " ; ".join(f"{d:%Y-%m-%d}" for d in ends),
-        "time_coordinate": "date = premier jour de la période (1er jour du premier mois)",
-        "time_coverage_start": f"{starts[0]:%Y-%m-%d}",
-        "time_coverage_end": f"{ends[-1]:%Y-%m-%d}",
-        "n_periods": len(periods),
-        "geospatial_lat_min": float(np.min(lat)), "geospatial_lat_max": float(np.max(lat)),
-        "geospatial_lon_min": float(np.min(lon)), "geospatial_lon_max": float(np.max(lon)),
-        "geospatial_lat_resolution": float(abs(np.diff(lat)).mean()) if lat.size > 1 else 0.0,
-        "geospatial_lon_resolution": float(abs(np.diff(lon)).mean()) if lon.size > 1 else 0.0,
-        "domain": "CEEAC (mailles hors CEEAC vides)",
-        "nodata_value": NODATA,
         **{f"dry_mask_{k}": (v if isinstance(v, (int, float, str)) else str(v))
            for k, v in dry_attrs.items() if k != "long_name"},
         "dry_mask_cells": " ; ".join(f"{label} : {int(d.sum())}"
@@ -477,15 +543,12 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
     written = []
     for layer in layers_of(product):
         stack = xr.concat([encode(layer, f, d) for f, d in zip(fields, dries)], dim=index)
-        # the statistics of the values themselves, codes left out
-        values = stack.values
         coded = dry_stack.values.copy()
         if layer.dominant:
-            coded |= values == NO_DOMINANT
-        data = values[~coded & np.isfinite(values)]
+            coded |= stack.values == NO_DOMINANT
+        stats = value_attrs(stack.values, coded)
         da = _finalise(stack, layer.variable)
         da.attrs = {"long_name": layer.description, "units": layer.units}
-        rows = style_classes(layer, scale, variable)
         encoding_text = (f"{_g(layer.dry_value)} = saison sèche ; vide (-9999) = hors CEEAC"
                          + (" ou sans loi gamma" if product.startswith("spi") else ""))
         if layer.dominant:
@@ -503,15 +566,9 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
                  "encoding": encoding_text,
                  "dry_season_value": layer.dry_value,
                  "display_floor_pct": layer.floor if layer.floor is not None else "aucun",
-                 "geomanager_minimum": float(np.nanmin(da.values)) if np.isfinite(
-                     da.values).any() else NODATA,
-                 "geomanager_maximum": float(np.nanmax(da.values)) if np.isfinite(
-                     da.values).any() else NODATA,
-                 "data_min": float(data.min()) if data.size else NODATA,
-                 "data_max": float(data.max()) if data.size else NODATA,
-                 "geomanager_style": style_text(rows),
-                 "geomanager_style_format": ("borne supérieure de classe | couleur | libellé ; "
-                                             "« reste » = couleur du reste des valeurs")}
+                 **stats,
+                 "geomanager_style": style_text(style_classes(layer, scale, variable)),
+                 "geomanager_style_format": STYLE_FORMAT}
         if layer.dominant and product == "terciles":
             attrs["dominance_rule"] = (
                 f"AN si pA > {_g(TERCILE_DOMINANT_HIGH)} et (pB < {_g(TERCILE_DOMINANT_LOW)} "
@@ -523,62 +580,313 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
             attrs["dominance_rule"] = (
                 "classe dont les chances montent le plus par rapport à 16 / 68 / 16 %, "
                 "montrée à partir de 20 % (sec, humide) ou 75 % (normal), décision D56")
-        attrs = {k: v for k, v in attrs.items() if v is not None}
         path = out_dir / f"{layer.name}_{scale}_{kind}_{scheme}_{cfg.cycle_id}.nc"
-        write_layer(da, path, attrs)
-        if check == "gdal":
-            check_like_geomanager(path, layer.variable)
-        elif check:
-            check_structure(path, layer.variable)
-        ctx.record_output(path, role="geomanager_layer", kind=kind, scheme=scheme,
-                          product=product, layer=layer.name, scale=scale)
-        written.append(path)
+        written.append(save_layer(ctx, da, path, attrs, check, family="forecast", kind=kind,
+                                  scheme=scheme, product=product, layer=layer.name,
+                                  scale=scale))
     return written
 
 
+# --------------------------------------------------- part du total annuel
+def export_share(cfg, ctx, variable: str, scale: str, folder: Path, check=True) -> list[Path]:
+    """La part du total annuel normal d'une échelle, toutes ses périodes."""
+    fields, src, periods = [], [], []
+    for path in period_files(folder):
+        with open_cf(path) as ds:
+            if "seasonal_share" not in ds:
+                continue
+            fields.append(ds["seasonal_share"].load())
+            src.append({**ds.attrs, "_file": path.name})
+        periods.append(period_from_key(src[-1].get("period", path.stem), cfg.init_date.month))
+    if not fields:
+        return []
+    index = time_index(cfg, periods)
+    stack = xr.concat(fields, dim=index).astype("float32")
+    stats = value_attrs(stack.values, np.zeros(stack.shape, dtype=bool))
+    da = _finalise(stack, "seasonal_share")
+    da.attrs = {"long_name": "Part du total annuel normal apportée par la période", "units": "%"}
+    style = maps.product_style("seasonal_share", scale, variable)
+    cmap, norm = maps._product_norm(style)
+    levels = style["levels"]
+    rows = [(levels[0], _hex(cmap.get_under()), f"< {_g(levels[0])} %")]
+    rows += [(hi, _hex(cmap(norm(0.5 * (lo + hi)))), f"{_g(lo)}–{_g(hi)} %")
+             for lo, hi in zip(levels[:-1], levels[1:])]
+    rows.append((None, _hex(cmap.get_over()), f"> {_g(levels[-1])} %"))
+    attrs = {
+        "title": (f"CAPC-AC — part du total annuel normal, {SCALE_FR.get(scale, scale)}, "
+                  f"cycle {cfg.cycle_id}"),
+        "summary": ("Part du total annuel normal (CHIRPS 1991–2020) apportée par chaque période "
+                    "prévue : situe la période dans le cycle saisonnier de chaque maille. "
+                    "Produit informatif, sans masque sec."),
+        "keywords": "climatologie, saisonnalité, précipitations, CEEAC, CHIRPS",
+        **common_attrs(cfg, ctx, src, periods, fields[0]["latitude"].values,
+                       fields[0]["longitude"].values),
+        "source_files": " ; ".join(f"{folder.relative_to(cfg.output_root)}/{a['_file']}"
+                                   for a in src),
+        "variable": variable, "scale": scale, "product": "seasonal_share",
+        "normal": src[0].get("normal", ""),
+        "observed_reference": src[0].get("source", ""),
+        "grid": src[0].get("grid", ""),
+        "period_days": " ; ".join(str(a.get("period_days", "")) for a in src),
+        "prorata_share_percent": " ; ".join(str(a.get("prorata_share_percent", ""))
+                                            for a in src),
+        "layer": "seasonal_share", "layer_variable": "seasonal_share",
+        "layer_description": da.attrs["long_name"], "units": "%",
+        "encoding": "vide (-9999) = hors CEEAC ; pas de saison sèche codée (produit "
+                    "climatologique)",
+        **stats,
+        "geomanager_style": style_text(rows), "geomanager_style_format": STYLE_FORMAT,
+    }
+    path = (share_root(cfg) / variable / scale /
+            f"seasonal_share_{scale}_{cfg.cycle_id}.nc")
+    return [save_layer(ctx, da, path, attrs, check, family="seasonal_share",
+                       variable=variable, scale=scale)]
+
+
+# ---------------------------------------------------------------- scores
+SCORE_DRY_CODE = DRY_CODE_CONTINUOUS
+SKILL_KIND_FR = {"raw": "brut", "calibrated": "calibré", "gain": "gain calibré − brut"}
+_CEEAC: dict = {}
+
+
+def ceeac_cells(cfg, field: xr.DataArray) -> np.ndarray:
+    """Mailles CEEAC d'une grille (cache par grille) : le code sec ne sort pas du domaine."""
+    from eccas_s2s.core.geo import mask_like
+
+    lat, lon = field["latitude"].values, field["longitude"].values
+    key = (lat.size, lon.size, float(lat[0]), float(lon[0]))
+    if key not in _CEEAC:
+        template = field.isel({d: 0 for d in field.dims
+                               if d not in ("latitude", "longitude")}, drop=True)
+        mask = mask_like(cfg.raw["paths"]["shapefile"], template)
+        _CEEAC[key] = mask.transpose("latitude", "longitude").values.astype(bool)
+    return _CEEAC[key]
+CATEGORY_FR = {"BN": "en dessous de la normale", "NN": "proche de la normale",
+               "AN": "au-dessus de la normale"}
+
+
+def score_classes(metric: str, variable: str, values: np.ndarray, gain: bool) -> list[tuple]:
+    """Classes de couleur d'une carte de score, comme ``map_score`` les dessine."""
+    style = maps.gain_style(metric) if gain else maps.style_of(metric, variable)
+    dry = (SCORE_DRY_CODE + 1, DRY_COLOR, "Saison sèche (hachurée sur la carte)")
+    if style.get("colors") and style.get("levels"):
+        levels, colours = style["levels"], style["colors"]
+        return [dry] + [(hi, _hex(c), f"{_g(lo)} à {_g(hi)}")
+                        for lo, hi, c in zip(levels[:-1], levels[1:], colours)]
+    field = xr.DataArray(values)
+    cmap, norm, _ = maps._discrete(style, field)
+    if norm is None:
+        return [dry]
+    if hasattr(norm, "boundaries"):
+        edges = list(norm.boundaries)
+    else:                                   # échelle symétrique autour de zéro
+        edges = list(np.linspace(norm.vmin, norm.vmax, 11))
+    rows = [dry, (edges[0], _hex(cmap.get_under() if hasattr(norm, "boundaries")
+                                 else cmap(0.0)), f"< {edges[0]:.3g}")]
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        rows.append((hi, _hex(cmap(norm(0.5 * (lo + hi)))), f"{lo:.3g} à {hi:.3g}"))
+    rows.append((None, _hex(cmap.get_over() if hasattr(norm, "boundaries") else cmap(1.0)),
+                 f"> {edges[-1]:.3g}"))
+    return rows
+
+
+def export_score(cfg, ctx, path: Path, out_dir: Path, *, system: str, model: str,
+                 variable: str, scale: str, product: str, metric: str, kind: str,
+                 method: str = "", model_label: str = "", product_label: str = "",
+                 dry_masks=None, check=True) -> list[Path]:
+    """
+    Une carte de score : un fichier par catégorie s'il y en a, toutes les périodes.
+
+    La saison sèche (hachurée sur la carte, D53) prend le code −999 ; ``kind``
+    vaut ``raw``, ``calibrated`` ou ``gain`` (calibré − brut).
+    """
+    with open_cf(path) as ds:
+        da = ds[metric].load()
+        src = dict(ds.attrs)
+        var_attrs = dict(da.attrs)
+        extra = {k: [str(v) for v in np.atleast_1d(ds[k].values)]
+                 for k in ("label", "label_fr") if k in ds.coords or k in ds}
+    keys = [str(k) for k in da["period"].values]
+    periods = [period_from_key(k, cfg.init_date.month) for k in keys]
+    index = time_index(cfg, periods)
+    cats = [str(c) for c in da["category"].values] if "category" in da.dims else [None]
+    gain = kind == "gain"
+    inside = ceeac_cells(cfg, da)
+    style = maps.gain_style(metric) if gain else maps.style_of(metric.replace("gain_", ""),
+                                                                 variable)
+    written = []
+    for cat in cats:
+        field = da.sel(category=cat) if cat is not None else da
+        layers, dries = [], []
+        for key in keys:
+            values = field.sel(period=key, drop=True)
+            dry = dry_masks.of(values, variable, scale, key) if dry_masks is not None else None
+            if dry is None:
+                dry = xr.zeros_like(values, dtype=bool)
+            # the map hatches the dry cells up to the border; the layer keeps the
+            # code inside the CEEAC, where the score lives
+            dry = dry.transpose("latitude", "longitude") & inside
+            values = values.transpose("latitude", "longitude")
+            dries.append(dry.values)
+            layers.append(xr.where(dry, SCORE_DRY_CODE, values))
+        stack = xr.concat(layers, dim=index).astype("float32")
+        coded = np.stack(dries)
+        stats = value_attrs(stack.values, coded)
+        clash = int(((stack.values <= SCORE_DRY_CODE + 1) & ~coded).sum())
+        if clash:
+            ctx.warn(f"{path} : {clash} valeur(s) ≤ {SCORE_DRY_CODE + 1:g}, confondues avec le "
+                     "code de la saison sèche")
+        name = f"{metric}_{cat}" if cat is not None else metric
+        title = maps.metric_title(metric.replace("gain_", ""))
+        da_out = _finalise(stack, name)
+        da_out.attrs = {"long_name": (("gain calibré − brut, " if gain else "") + title
+                                      + (f", catégorie {cat}" if cat else "")),
+                        "units": var_attrs.get("units", "1")}
+        rows = score_classes(metric if gain else metric.replace("gain_", ""), variable,
+                             stack.values[np.isfinite(stack.values) & ~coded], gain)
+        attrs = {
+            "title": (f"CAPC-AC — skill {SKILL_KIND_FR.get(kind, kind)}"
+                      f" de {model_label or model}, {product_label or product}, {title}, "
+                      f"{SCALE_FR.get(scale, scale)}, init. {cfg.init_date:%Y-%m-%d}"),
+            "summary": ("Score de vérification des hindcasts 1993–2016 (validation croisée "
+                        "LOYO) contre CHIRPS, par point de grille, pour le mois "
+                        "d'initialisation du cycle ; une couche, toutes les échéances sur "
+                        "l'axe du temps, pour import dans GeoManager."),
+            "keywords": f"vérification, skill, hindcast, {metric}, {product}, CEEAC",
+            **{k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in src.items()
+               if k not in ("history", "label", "label_fr", "scale", "period_key",
+                            "text_axes", "Conventions", "source", "kind")},
+            "product_kind": src.get("kind", ""),
+            **common_attrs(cfg, ctx, [src] * len(periods), periods,
+                           da["latitude"].values, da["longitude"].values),
+            "source_files": f"{path.relative_to(cfg.output_root)}",
+            "system": system, "model": model, "model_label": model_label or model,
+            "variable": variable, "scale": scale, "product": product,
+            "product_label": product_label or product,
+            "metric": metric, "metric_title": title,
+            "metric_long_name": var_attrs.get("long_name", ""),
+            "category": cat or "",
+            "category_description": CATEGORY_FR.get(cat, "") if cat else "",
+            "kind": kind,
+            "calibration_method": method,
+            "skill_reading": str(style.get("caption", "")).replace("\n", " "),
+            "no_skill_value": style.get("no_skill") if style.get("no_skill") is not None
+            else "",
+            "layer": name, "layer_variable": name,
+            "layer_description": da_out.attrs["long_name"],
+            "units": da_out.attrs["units"],
+            "encoding": (f"{_g(SCORE_DRY_CODE)} = saison sèche (masque IRI de la période, "
+                         "hachuré sur la carte, D53) ; vide (-9999) = hors CEEAC ou score "
+                         "non défini"),
+            "dry_season_value": SCORE_DRY_CODE,
+            "dry_mask_cells": " ; ".join(f"{p.label(cfg.init_date.year)} : {int(d.sum())}"
+                                         for p, d in zip(periods, dries)),
+            **stats,
+            "geomanager_style": style_text(rows), "geomanager_style_format": STYLE_FORMAT,
+        }
+        if "label_fr" in extra:
+            attrs["period_labels_fr"] = " ; ".join(extra["label_fr"])
+        tag = "_".join(x for x in (system, model, kind if kind != "gain" else "calibrated",
+                                   method) if x)
+        out = out_dir / f"{name}_{product}_{scale}_{tag}_{cfg.cycle_id}.nc"
+        written.append(save_layer(ctx, da_out, out, attrs, check, family="skill", kind=kind,
+                                  system=system, model=model, product=product, metric=metric,
+                                  category=cat or "", scale=scale))
+    return written
+
+
+# ---------------------------------------------------------------- dossiers
+def geomanager_root(cfg) -> Path:
+    """Toutes les couches GeoManager d'un cycle, en un seul endroit."""
+    return cfg.output_root / "geomanager" / cfg.cycle_id
+
+
 def geomanager_dir(cfg) -> Path:
-    return cfg.output_root / "mme" / cfg.cycle_id / "geomanager"
+    """Couches des produits de prévision."""
+    return geomanager_root(cfg) / "forecast"
+
+
+def share_root(cfg) -> Path:
+    return geomanager_root(cfg) / "seasonal_share"
+
+
+def skill_root(cfg) -> Path:
+    return geomanager_root(cfg) / "skill"
+
+
+#: les cartes de skill que dessinent OP-07, OP-08 et OP-10 (mêmes sélections)
+SKILL_MAPS = (
+    {"kind": "raw", "systems": ("c3s", "nmme")},
+    {"kind": "calibrated", "systems": ("c3s", "nmme")},
+    {"kind": "gain", "systems": ("c3s", "nmme"), "products": ["terciles"]},
+    {"kind": "raw", "systems": ("mme",)},
+    {"kind": "calibrated", "systems": ("mme",), "methods": ["recommended"]},
+)
 
 
 def run(config: str, variables=("precip",), scales=None, kinds=("calibrated",),
-        schemes=SCHEMES, products=None, check: bool = True) -> RunContext:
+        schemes=SCHEMES, products=None, check: bool = True,
+        families=("forecast",)) -> RunContext:
+    """
+    Couches GeoManager d'un cycle déjà produit.
+
+    ``families`` : ``forecast`` (produits multi-modèles de ``kinds``),
+    ``seasonal_share`` (part du total annuel) et ``skill`` (toutes les cartes de
+    score que tracent les notebooks, sans les redessiner).
+    """
     cfg = load_cycle(config)
     with RunContext(cfg, step="geomanager_export") as ctx:
-        for key, value in (("kinds", list(kinds)), ("schemes", list(schemes)),
-                           ("variables", list(variables)), ("scales", scales),
-                           ("products", products), ("check", check)):
+        for key, value in (("families", list(families)), ("kinds", list(kinds)),
+                           ("schemes", list(schemes)), ("variables", list(variables)),
+                           ("scales", scales), ("products", products), ("check", check)):
             ctx.record_parameter(key, value)
-        jobs = []
-        for kind in kinds:
-            root = multimodel_dir(cfg, kind)
-            for variable in variables:
-                for scale_dir in sorted((root / variable).glob("*")):
-                    scale = scale_dir.name
-                    if not scale_dir.is_dir() or (scales and scale not in scales):
-                        continue
-                    for scheme in schemes:
-                        for folder in sorted((scale_dir / scheme).glob("*")):
-                            if not folder.is_dir() or not period_files(folder):
-                                continue
-                            if products and folder.name not in products:
-                                continue
-                            jobs.append((kind, variable, scale, scheme, folder))
-        if not jobs:
-            ctx.warn("aucun produit multi-modèle à exporter")
-        if check and gdal_reads_netcdf():
-            check = "gdal"
-        elif check:
-            ctx.log.info("GDAL sans pilote netCDF dans cet environnement : contrôle de la "
-                         "structure seulement (une variable, time/lat/lon, latitudes "
-                         "décroissantes, CRS)")
+        check = resolve_check(ctx, check)
         ctx.record_parameter("check_mode", check or "aucun")
-        progress = ctx.progress(len(jobs), "sorties GeoManager")
-        for kind, variable, scale, scheme, folder in jobs:
-            out_dir = geomanager_dir(cfg) / kind / variable / scale / scheme
-            export_product(cfg, ctx, kind, variable, scale, scheme, folder.name, folder,
-                           out_dir, check=check)
-            progress.step(f"{kind} {scale} {scheme} {folder.name}")
-        ctx.log.info("%d couche(s) GeoManager écrite(s)", len(ctx.outputs))
+
+        if "forecast" in families:
+            jobs = []
+            for kind in kinds:
+                root = multimodel_dir(cfg, kind)
+                for variable in variables:
+                    for scale_dir in sorted((root / variable).glob("*")):
+                        scale = scale_dir.name
+                        if not scale_dir.is_dir() or (scales and scale not in scales):
+                            continue
+                        for scheme in schemes:
+                            for folder in sorted((scale_dir / scheme).glob("*")):
+                                if not folder.is_dir() or not period_files(folder):
+                                    continue
+                                if products and folder.name not in products:
+                                    continue
+                                jobs.append((kind, variable, scale, scheme, folder))
+            if not jobs:
+                ctx.warn("aucun produit multi-modèle à exporter")
+            progress = ctx.progress(len(jobs), "couches GeoManager des produits")
+            for kind, variable, scale, scheme, folder in jobs:
+                out_dir = geomanager_dir(cfg) / kind / variable / scale / scheme
+                export_product(cfg, ctx, kind, variable, scale, scheme, folder.name, folder,
+                               out_dir, check=check)
+                progress.step(f"{kind} {scale} {scheme} {folder.name}")
+
+        if "seasonal_share" in families:
+            from eccas_s2s.operations.season_share import share_dir
+
+            for variable in variables:
+                for folder in sorted((share_dir(cfg) / variable).glob("*")):
+                    if folder.is_dir() and (not scales or folder.name in scales):
+                        export_share(cfg, ctx, variable, folder.name, folder, check=check)
+
+        if "skill" in families:
+            from eccas_s2s.operations import plot_skill_raw
+
+            for spec in SKILL_MAPS:
+                plot_skill_raw.export_layers(cfg, ctx, kind=spec["kind"],
+                                             systems=spec["systems"],
+                                             methods=spec.get("methods"),
+                                             products=spec.get("products") or products,
+                                             variables=variables, scales=scales, check=check)
+        ctx.log.info("%d couche(s) GeoManager écrite(s) dans %s", len(ctx.outputs),
+                     geomanager_root(cfg))
     return ctx
 
 
@@ -586,17 +894,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--families", nargs="+", default=["forecast"],
+                    choices=["forecast", "seasonal_share", "skill"],
+                    help="produits de prévision, part du total annuel, cartes de skill")
     ap.add_argument("--variables", nargs="+", default=["precip"])
     ap.add_argument("--scales", nargs="+", choices=["decade", "month", "season"])
-    ap.add_argument("--kinds", nargs="+", default=["calibrated"], choices=["raw", "calibrated"])
+    ap.add_argument("--kinds", nargs="+", default=["calibrated"], choices=["raw", "calibrated"],
+                    help="prévision : brute, calibrée ou les deux")
     ap.add_argument("--schemes", nargs="+", default=list(SCHEMES), choices=list(SCHEMES))
     ap.add_argument("--products", nargs="+")
     ap.add_argument("--no-check", action="store_true",
                     help="ne pas relire chaque fichier comme GeoManager le lit")
     args = ap.parse_args(argv)
     ctx = run(args.config, variables=args.variables, scales=args.scales, kinds=args.kinds,
-              schemes=args.schemes, products=args.products, check=not args.no_check)
-    print(f"{ctx.status} — {len(ctx.outputs)} couche(s) — {ctx.run_dir}")
+              schemes=args.schemes, products=args.products, check=not args.no_check,
+              families=args.families)
+    print(f"{ctx.status} — {len(ctx.outputs)} couche(s) — {geomanager_root(load_cycle(args.config))}")
 
 
 if __name__ == "__main__":
