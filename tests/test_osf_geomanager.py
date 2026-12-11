@@ -69,9 +69,9 @@ def test_dry_season_and_floor_codes():
     field = xr.DataArray([[-5.0, 1.0, 20.0], [0.0, 3.0, -40.0]], dims=("latitude", "longitude"),
                          coords=GRID)
     values = gx.encode(anomaly, field, dry).values
-    assert values[0, 0] == gx.ANOMALY_MONTH_DRY_CODE == -300 and values[0, 1] == 1.0
-    seasonal = gx.layers_of("anomalie", "season")[0]
-    assert gx.encode(seasonal, field, dry).values[0, 0] == gx.DRY_CODE_CONTINUOUS
+    assert values[0, 0] == gx.ANOMALY_DRY_CODE == -300 and values[0, 1] == 1.0
+    total = gx.layers_of("cumul")[0]
+    assert gx.encode(total, field, dry).values[0, 0] == gx.TOTAL_DRY_CODE == -10
 
 
 def test_spi_dominant_compares_with_16_68_16():
@@ -95,8 +95,8 @@ def test_style_classes_match_the_user_style():
     dominant = gx.style_classes(terciles[3], "season")
     assert dominant[1][0] == 12 and dominant[2][2] == "BN 38–50 %"
     assert [r[0] for r in dominant[-6:]] == [250, 260, 270, 280, 290, 300]
-    anomaly = gx.style_classes(gx.layers_of("anomalie", "season")[0], "season")
-    assert anomaly[0][0] == gx.DRY_CODE_CONTINUOUS + 1 and anomaly[-1][0] is None
+    anomaly = gx.style_classes(gx.layers_of("anomalie")[0], "season")
+    assert anomaly[0][0] == gx.ANOMALY_DRY_CODE + 1 and anomaly[-1][0] is None
     assert "reste" in gx.style_text(anomaly)
 
 
@@ -179,8 +179,8 @@ CASES = [(p, s) for p in ["spi", "anomalie", "cumul", "depassement_300mm", "terc
 
 @pytest.mark.parametrize("product,scale", CASES)
 def test_every_class_keeps_its_colour_in_geomanager(product, scale):
-    """GeoManager spreads 255 colours between the integer min and max of its style."""
-    for layer in gx.layers_of(product, scale):
+    """GeoManager spreads 256 colours between the integer min and max of its style."""
+    for layer in gx.layers_of(product):
         rows, (lo, hi) = gx.product_scale(layer, scale)
         vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi, layer.style_min)
         assert isinstance(vmin, int) and isinstance(vmax, int)
@@ -219,13 +219,16 @@ def test_score_scale_keeps_the_classes():
         assert gx.geomanager_colour([value], rows, vmin, vmax) == [colour]
 
 
-def test_monthly_anomaly_and_exceedance_codes_close_to_their_scale():
+def test_continuous_dry_codes_close_to_their_scale():
     """With −999, a −45 mm anomaly showed as −40 to −30 mm and 2.5 % as 5–10 % (11/12/2026)."""
     cases = [("anomalie", "month", (-300, 125), [-120.0, -45.0, -25.0, 0.0, 35.0, 90.0]),
+             ("anomalie", "season", (-300, 175), [-140.0, -60.0, -24.0, 20.0, 45.0, 120.0]),
+             ("cumul", "month", (-10, 600), [5.0, 22.0, 48.0, 140.0, 240.0, 450.0]),
+             ("cumul", "season", (-10, 1300), [20.0, 45.0, 95.0, 280.0, 480.0, 850.0]),
              ("depassement_300mm", "month", (-10, 100), [2.5, 12.5, 47.5, 97.5]),
              ("depassement_600mm", "season", (-10, 100), [2.5, 52.5])]
     for product, scale, bounds, values in cases:
-        layer = gx.layers_of(product, scale)[0]
+        layer = gx.layers_of(product)[0]
         rows, (lo, hi) = gx.product_scale(layer, scale)
         vmin, vmax, rows = gx.geomanager_range(rows, layer.dry_value, lo, hi)
         assert (vmin, vmax) == bounds
@@ -238,3 +241,18 @@ def test_monthly_anomaly_and_exceedance_codes_close_to_their_scale():
             expected.append(next(c for b, c, _ in rows[1:] if b is None or v <= b))
         assert new == expected
         assert old != expected                 # l'ancien codage décalait des classes
+
+
+def test_dry_colour_limit_flags_values_painted_grey():
+    """The warning counts the real values GeoManager would paint like the dry season."""
+    anomaly = gx.layers_of("anomalie")[0]
+    rows, (lo, hi) = gx.product_scale(anomaly, "season")
+    vmin, vmax, rows = gx.geomanager_range(rows, anomaly.dry_value, lo, hi)
+    limit = gx.dry_colour_limit(rows, vmin, vmax)
+    assert -300 < limit < -298                               # one palette step above −300
+    assert gx.geomanager_colour([limit - 0.01], rows, vmin, vmax) == [gx.DRY_COLOR]
+    assert gx.geomanager_colour([limit + 0.01], rows, vmin, vmax) != [gx.DRY_COLOR]
+    spi = gx.layers_of("spi")[0]
+    rows, (lo, hi) = gx.product_scale(spi, "month")
+    vmin, vmax, rows = gx.geomanager_range(rows, spi.dry_value, lo, hi, spi.style_min)
+    assert gx.dry_colour_limit(rows, vmin, vmax) == pytest.approx(-4 + 7 / 256)

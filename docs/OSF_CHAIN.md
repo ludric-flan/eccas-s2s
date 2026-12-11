@@ -316,8 +316,8 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   entier (erreur 500 à l'import, corrigée le 11/12/2026). Le contrôle de l'export rejoue les
   étapes de GeoManager (`read_raster_info`, découpe au pays `clip_netcdf`, un COG par date).
   La saison sèche est **dans la couche** : 1 pour les probabilités montrées à partir d'un seuil
-  et les cartes de catégorie dominante, −999 pour les champs continus (cumul, anomalie, SPI,
-  dépassement d'un seuil en mm). Ce que la carte PNG laisse en blanc est laissé vide : terciles
+  et les cartes de catégorie dominante, un code près de l'échelle de la carte pour les champs
+  continus (voir plus bas). Ce que la carte PNG laisse en blanc est laissé vide : terciles
   sous 40 %, catégories, quintiles et médiane sous 35 %, classes SPI sous 20 % (sec, humide) et
   75 % (normal). Terciles : BN, NN, AN et catégorie dominante (règles de
   `plot_tercile_summary`, codes p, 100 + p, 200 + p, 10 = aucune) ; classes SPI : sec, normal,
@@ -330,16 +330,29 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   `RasterStyle.get_custom_palette` sur un pas de 254 ; les valeurs au-delà des bornes prennent la
   première ou la dernière couleur. Un code sec loin de l'échelle écrase donc les classes : avec
   −999, tout le SPI tombait dans la dernière couleur (la carte n'affichait que le masque sec et
-  « > 3 », 11/12/2026). Codes secs retenus, près de l'échelle de chaque carte : **SPI −10**
-  (style −4 à 3, le −10 en dessous prend la première couleur, grise), **dépassements d'un seuil
-  en mm −10** (style −10 à 100), **anomalie mensuelle −300** (style −300 à 125 ; anomalies
-  prévues ≥ −190 mm), 1 pour les probabilités (0 à 100) et les catégories dominantes (0 à 300) ;
-  l'anomalie saisonnière, le cumul et les scores gardent −999 (scores : style −1 à 1, le −999 pris
-  par la première couleur). Le maximum dépasse le haut de l'échelle d'une classe quand la classe
-  « > haut » a sa propre couleur. Les tests simulent la palette exacte (`geomanager_palette`,
-  `geomanager_colour`) : sur les couches de prévision 202611, 1,9 % des mailles changent de
-  classe (bords de classe) ; il reste 12,9 % pour l'anomalie saisonnière et 8,1 % pour le cumul
-  mensuel, à −999.
+  « > 3 », 11/12/2026), et 6 à 35 % des valeurs des autres champs continus passaient dans une
+  classe voisine. Codes secs retenus, près de l'échelle de chaque carte (11/12/2026) :
+
+  | Couche | Saison sèche | Style GeoManager (min / max) |
+  |---|---|---|
+  | probabilités (terciles, classes SPI, catégories, quintiles, médiane) | 1 | 0 / 100 |
+  | catégorie dominante (terciles, classes SPI) | 1 | 0 / 300 |
+  | dépassement d'un seuil en mm | −10 | −10 / 100 |
+  | cumul | −10 | −10 / 600 (mois), −10 / 1300 (saison) |
+  | anomalie | −300 | −300 / 125 (mois), −300 / 175 (saison) |
+  | SPI | −10 | −4 / 3 |
+  | scores | −999 | −1 / 1 (0 / 1 pour la GROC) |
+
+  Le code sec sous le minimum (SPI, scores) prend la première couleur, grise. −300 reste sous les
+  anomalies prévues (−190 mm par mois, −240 mm par saison au plus en 202609 et 202611) ; l'export
+  avertit de toute valeur que GeoManager peindrait comme la saison sèche (`dry_colour_limit`). Le
+  maximum dépasse le haut de l'échelle d'une classe quand la classe « > haut » a sa propre
+  couleur. Les tests simulent la palette exacte (`geomanager_palette`, `geomanager_colour`) : sur
+  les couches de prévision 202611, 2,6 % des valeurs (saison sèche exclue) tombent dans une
+  classe voisine, près d'une borne (palette de 256 couleurs, pas de (max − min)/256, et écart
+  entre les pas 254 et 256) : 0,9–2,0 % pour le cumul, 1,7–2,4 % pour le SPI, 2,8–3,2 % pour les
+  dépassements, 5,2–6,8 % pour l'anomalie (classes de 10 et 25 mm, pas de 1,7 et 1,9 mm). Des seuils décalés pour compenser les deux pas
+  (254 et 256) n'y gagnent pas partout : écartés.
   Les terciles saisonniers 202611 sont identiques, valeur pour valeur,
   aux fichiers du script. **Toutes les cartes ont leur couche** : la part du total annuel (sans
   masque sec, produit climatologique) et chaque carte de skill — modèles bruts et calibrés
