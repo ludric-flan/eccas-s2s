@@ -666,6 +666,14 @@ STYLE_FORMAT = ("borne supérieure de classe | couleur | libellé ; « reste » 
 
 
 # ------------------------------------------------------- produits de prévision
+def observed_source(cfg, variable: str) -> str:
+    """Observation de référence d'une variable : la version CHIRPS du cycle, ou ERA5."""
+    if variable == "precip":
+        from eccas_s2s.obs.chirps import chirps_version, source_label
+        return source_label(chirps_version(cfg))
+    return "ERA5"
+
+
 def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
                    product: str, folder: Path, out_dir: Path, check=True) -> list[Path]:
     """Toutes les couches d'un produit, chacune avec toutes ses périodes."""
@@ -714,7 +722,7 @@ def export_product(cfg, ctx, kind: str, variable: str, scale: str, scheme: str,
         "product_kind": var_attrs.get("kind", ""),
         "product_event": var_attrs.get("event", ""),
         "own_climatology": int(var_attrs.get("own_climatology", 0)),
-        "observed_reference": "CHIRPS v2.0, normales 1991–2020",
+        "observed_reference": f"{observed_source(cfg, variable)}, normales 1991–2020",
         "hindcast_period": "1993–2016",
         **{f"dry_mask_{k}": (v if isinstance(v, (int, float, str)) else str(v))
            for k, v in dry_attrs.items() if k != "long_name"},
@@ -807,7 +815,8 @@ def export_share(cfg, ctx, variable: str, scale: str, folder: Path, check=True) 
     attrs = {
         "title": (f"CAPC-AC — part du total annuel normal, {SCALE_FR.get(scale, scale)}, "
                   f"cycle {cfg.cycle_id}"),
-        "summary": ("Part du total annuel normal (CHIRPS 1991–2020) apportée par chaque période "
+        "summary": (f"Part du total annuel normal ({observed_source(cfg, variable)} 1991–2020) "
+                    "apportée par chaque période "
                     "prévue : situe la période dans le cycle saisonnier de chaque maille. "
                     "Produit informatif, sans masque sec."),
         "keywords": "climatologie, saisonnalité, précipitations, CEEAC, CHIRPS",
@@ -948,7 +957,7 @@ def export_score(cfg, ctx, path: Path, out_dir: Path, *, system: str, model: str
                       f" de {model_label or model}, {product_label or product}, {title}, "
                       f"{SCALE_FR.get(scale, scale)}, init. {cfg.init_date:%Y-%m-%d}"),
             "summary": ("Score de vérification des hindcasts 1993–2016 (validation croisée "
-                        "LOYO) contre CHIRPS, par point de grille, pour le mois "
+                        f"LOYO) contre {observed_source(cfg, variable)}, par point de grille, pour le mois "
                         "d'initialisation du cycle ; une couche, toutes les échéances sur "
                         "l'axe du temps, pour import dans GeoManager."),
             "keywords": f"vérification, skill, hindcast, {metric}, {product}, CEEAC",

@@ -24,7 +24,10 @@ Les cartes de scores par point de grille sont calculées en Python (`eccas_s2s.v
 ## Démarrer un nouveau cycle mensuel
 
 1. Copier `config/cycle_YYYYMM.yaml` du mois précédent en `config/cycle_<nouveau>.yaml`.
-2. Modifier `cycle.init_date` et vérifier les numéros de système C3S (`systems.c3s.models`).
+2. Modifier `cycle.init_date`, vérifier les numéros de système C3S (`systems.c3s.models`) et
+   leur horizon quotidien `max_lead_days` (de décembre à mai il faut 182 jours), et choisir la
+   version de CHIRPS (`observations.precip.version` : `"2.0"` ou `"3.0"`, avec les
+   `daily_paths` de cette version, D59).
 3. Lancer les étapes dans l'ordre (les scripts s'ajoutent phase après phase) :
 
 | Étape | Commande | Phase |
@@ -33,8 +36,8 @@ Les cartes de scores par point de grille sont calculées en Python (`eccas_s2s.v
 | | *une ou plusieurs variables (`precip`, `t2m` ou `tmoy`, `tmax`, `tmin`), téléchargées l'une après l'autre, un manifeste chacune. Chaque modèle reçoit les flux déclarés par sa clé `precip_from` : journalier, mensuel, ou les deux. `--stream daily\|monthly` force un flux.* | |
 | E2 · contrôle qualité C3S | `python scripts/run_qc_c3s.py --config config/cycle_202611.yaml --variables precip tmax tmin` | P0 |
 | | *les deux flux, reconnus au nom du fichier : journalier (horizon en jours, comparé à `max_lead_days`) et mensuel (ensembles décalés regroupés comme à la lecture, membres comptés année par année, horizon en mois comparé à `horizon.max_lead_months`). Un flux attendu par la configuration (`precip_from`, T2m mensuelle) et absent est signalé.* | |
-| E1 · mise à jour de CHIRPS (année en cours, à chaque cycle) | `python scripts/run_download_chirps.py --config config/cycle_202611.yaml` | P1 |
-| | *sans `--years` : l'année du dernier mois écoulé. Une année incomplète est retéléchargée si UCSB a publié un fichier plus récent (date `Last-Modified`) ; une année complète, jamais. `--refresh` force.* | |
+| E1 · mise à jour de CHIRPS (année en cours, à chaque cycle) | `python scripts/run_download_chirps.py --config config/cycle_202612.yaml` | P1 |
+| | *sans `--years` : l'année du dernier mois écoulé. Une année incomplète est retéléchargée si UCSB a publié un fichier plus récent (date `Last-Modified`) ; une année complète, jamais. `--refresh` force. La version est celle du cycle ; `--version 2.0\|3.0` télécharge l'autre sans changer le cycle (D59).* | |
 | E1 · référence CHIRPS (archive + normales, seulement si CHIRPS a changé) | `python scripts/run_obs_chirps.py --config config/cycle_202609.yaml` | P1 |
 | E2 · cumuls C3S par période | `python scripts/run_c3s_totals.py --config config/cycle_202609.yaml` | P1 |
 | | *`--streams monthly` ne recalcule qu'un flux (sans réécrire l'autre fichier) ; `--periods` choisit les périodes (voir ci-dessous).* | |
@@ -67,7 +70,8 @@ Tester une requête sans télécharger : ajouter `--dry-run`.
 | Contenu | Emplacement (défini dans le YAML) |
 |---|---|
 | Données brutes immuables | `DATA_OSF/raw/<système>/<YYYYMM>/` |
-| Référence CHIRPS dérivée (partagée par tous les cycles) | `DATA_OSF/derived/obs/chirps/` |
+| CHIRPS quotidien découpé sur la CEEAC (0,25°) | v2.0 : `DATA_OSF/raw/chirps/daily_p25/chirps-v2.0.<YYYY>.days_p25_ECCAS.nc` ; v3.0 : `DATA_OSF/raw/chirps/CHIRPSv3.0/daily_p25/chirps-v3.0.<YYYY>.days_p25_ECCAS.nc` |
+| Référence CHIRPS dérivée (partagée par les cycles d'une même version) | v2.0 : `DATA_OSF/derived/obs/chirps/` ; v3.0 : `DATA_OSF/derived/obs/chirps_v3.0/` |
 | Référence température ERA5 dérivée | `DATA_OSF/derived/obs/era5/` |
 | Valeurs NMME par période | `DATA_OSF/derived/nmme/<YYYYMM>/` |
 | Cumuls C3S par période | `DATA_OSF/derived/c3s/<YYYYMM>/c3s_<centre>_<variable>_<kind>_periods.nc` (flux journalier) et `…_periods_monthly.nc` (flux mensuel) |
@@ -362,6 +366,20 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
   Tout va sous `OUTPUTS_OSF/geomanager/<cycle>/` ; module `operations/geomanager_export.py`,
   section 2 d'OP-09, et les étapes de cartes d'OP-07, OP-08 et OP-10. GDAL lit le netCDF grâce
   aux greffons `libgdal-netcdf` et `libgdal-hdf5` de l'environnement.
+- **Version de CHIRPS (D59, 15/12/2026).** Chaque cycle choisit CHIRPS v2.0 ou v3.0
+  (`observations.precip.version`, 2.0 si absent : les cycles 202609–202611 restent en v2.0).
+  Toute la chaîne suit ce choix : téléchargement, cumuls et normales 1991–2020, calibration,
+  scores, masque sec, SPI, produits et leurs attributs (`observed_reference`, titres de la part
+  annuelle). Les deux versions ne se mélangent jamais : fichiers bruts et archives dérivées
+  dans des dossiers distincts (tableau « Où sont les fichiers »), et un cycle refuse un fichier
+  quotidien qui n'est pas de sa version. Les scores de hindcast d'un cycle en v3.0 ne réutilisent
+  pas ceux d'un cycle en v2.0 : la signature D54 porte sur les valeurs observées. **Source v3.0**
+  (celle du script CAPC-AC `download_chirps_v3_ceeac.py`) : quotidien final, désagrégation `rnl`,
+  publié à 0,05° seulement,
+  `https://data.chc.ucsb.edu/products/CHIRPS/v3.0/daily/final/rnl/netcdf/byYear/chirps-v3.0.rnl.<YYYY>.days_p05.nc` ;
+  l'année est découpée sur la CEEAC à 0,05° (900 × 600 mailles) puis moyennée par blocs de
+  5 × 5 vers 0,25° (une maille en partie sur la mer prend la moyenne de ses sous-mailles
+  valides), exactement comme le script. La v2.0 reste prise dans le produit 0,25° de UCSB.
 - **Réutilisation des scores de hindcast (D54, 08/12/2026).** Le skill d'un mois
   d'initialisation ne dépend pas de l'année prévue. `run_skill_raw`, `run_calibrate_hindcast` et
   `run_skill_multimodel` reprennent les scores existants du même mois quand les données
@@ -401,7 +419,7 @@ python scripts/run_housekeeping.py --config config/cycle_202609.yaml --to-cf
 - **Lecture des cartes de skill :** même grille de lecture pour toutes les métriques — **gris sous la valeur sans skill, vert au-dessus** — et une phrase sous chaque carte rappelant la condition de bon skill (AUC > 0,5, RPSS > 0, …).
 - **Diagrammes de fiabilité et ROC :** tracés en R, à partir des couples de **tous les points de grille du masque** (24 années seules ne remplissent pas dix classes de probabilité). Les intervalles de confiance rééchantillonnent des **années entières** (les points de grille voyagent avec leur année), et une classe alimentée par trop peu d'années est marquée d'une croix grise hors de la courbe. Une figure de fiabilité et une figure ROC par période, les trois catégories sur le même repère.
 - **Hindcasts C3S :** demandés avec un jour d'échéance de plus, pour couvrir le 29 février des années bissextiles.
-- **Horizon :** `max_lead_days` = horizon **reçu** (DWD 181 j, Météo-France 212 j pour l'init. 09) ; le contrôle qualité signale tout écart avec la configuration.
+- **Horizon :** `max_lead_days` = horizon **reçu** (DWD 181 j, Météo-France 212 j pour l'init. 09 ; DWD 182 j pour l'init. 12, lu sur le CDS) ; le contrôle qualité signale tout écart avec la configuration.
 - **Horizon commun 6 mois d'échéance** (`horizon.max_lead_months` dans le cycle) : le CDS refuse `leadtime_month 7` pour UKMO, BoM et NCEP, qui n'auraient donc au-delà ni mois ni saison. Une période est retenue si `month_offset + n_months <= 6` — pour une init. de septembre, jusqu'à **février 2027** et **DJF 2026-27**.
 - **Choix des périodes (`--periods`)** : toute étape accepte le même sélecteur, et c'est lui qui décide dès qu'il est donné — une commande d'exploitation ne dépend donc jamais de ce que contient le bloc `development`.
 

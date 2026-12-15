@@ -10,6 +10,17 @@ all forecast cycles; a cycle then only *selects* the periods it needs.
 Date convention: CHIRPS ``time`` denotes the day the rain fell ("time variable
 denotes the first day of the given day"), which matches the OSF lead-day
 convention for C3S (see :mod:`eccas_s2s.core.daily`).
+
+**Version (D59).** The chain reads CHIRPS v2.0 or v3.0, chosen per cycle by
+``observations.precip.version``. Each version keeps its own raw files and its
+own derived archives (totals, normals), so the two never mix:
+
+=========  ======================================  ==========================
+version    raw daily files (0.25°)                 derived archives
+=========  ======================================  ==========================
+2.0        ``raw/chirps/daily_p25/``               ``derived/obs/chirps/``
+3.0        ``raw/chirps/CHIRPSv3.0/daily_p25/``    ``derived/obs/chirps_v3.0/``
+=========  ======================================  ==========================
 """
 from __future__ import annotations
 
@@ -28,6 +39,51 @@ from eccas_s2s.obs.regrid import snap_coords
 SUSPICIOUS_DAILY_MM = 300.0
 
 _ENCODING = {"zlib": True, "complevel": 4, "dtype": "float32", "_FillValue": np.float32(-9999.0)}
+
+#: CHIRPS versions the chain can read (``observations.precip.version``)
+VERSIONS = ("2.0", "3.0")
+#: version of the cycles written before the option existed
+DEFAULT_VERSION = "2.0"
+
+
+def check_version(version) -> str:
+    """The version as text (``"2.0"`` or ``"3.0"``); anything else is an error."""
+    text = str(version).strip().lstrip("vV")
+    if text in ("2", "3"):
+        text += ".0"
+    if text not in VERSIONS:
+        raise ValueError(f"version CHIRPS inconnue : {version!r} (possibles : {', '.join(VERSIONS)})")
+    return text
+
+
+def chirps_version(cfg) -> str:
+    """Version of CHIRPS the cycle works with (2.0 when the configuration says nothing)."""
+    return check_version(cfg.raw["observations"]["precip"].get("version", DEFAULT_VERSION))
+
+
+def source_label(version) -> str:
+    return f"CHIRPS v{check_version(version)}"
+
+
+def raw_dir(data_root, version, resolution: str = "p25") -> Path:
+    """Folder of the daily files of a version cut to the ECCAS box (``p25`` or ``p05``)."""
+    base = Path(data_root) / "raw" / "chirps"
+    version = check_version(version)
+    if version == "2.0":                        # the folder of the first cycles
+        return base / f"daily_{resolution}"
+    return base / f"CHIRPSv{version}" / f"daily_{resolution}"
+
+
+def local_name(version, year: int, resolution: str = "p25") -> str:
+    """Name of the yearly daily file cut to the ECCAS box."""
+    return f"chirps-v{check_version(version)}.{year}.days_{resolution}_ECCAS.nc"
+
+
+def derived_dir(data_root, version) -> Path:
+    """Folder of the derived archives (totals, normals, QC) of a version."""
+    version = check_version(version)
+    name = "chirps" if version == "2.0" else f"chirps_v{version}"
+    return Path(data_root) / "derived" / "obs" / name
 
 
 def expand_paths(paths) -> list[Path]:
@@ -96,7 +152,8 @@ def _month_qc(block: xr.DataArray, year: int, month: int, land_mask: xr.DataArra
     }
 
 
-def process_daily(da: xr.DataArray, land_mask: xr.DataArray | None = None, progress=None):
+def process_daily(da: xr.DataArray, land_mask: xr.DataArray | None = None, progress=None,
+                  source: str = "CHIRPS v2.0"):
     """
     One streaming pass over a daily precipitation field: QC + calendar totals.
 
@@ -111,6 +168,7 @@ def process_daily(da: xr.DataArray, land_mask: xr.DataArray | None = None, progr
     A total is NaN at a cell if any day of the period is missing there
     (``skipna=False``). ``land_mask`` (True = cell of the domain) defaults to the
     cells valid on the first day. ``progress(year, month)`` is called per month.
+    ``source`` names the product in the attributes of the totals.
     """
     times = pd.DatetimeIndex(da["time"].values)
     if land_mask is None:
@@ -140,7 +198,7 @@ def process_daily(da: xr.DataArray, land_mask: xr.DataArray | None = None, progr
     for out, label in ((dekads, "dekadal"), (months, "monthly")):
         out.name = "precip"
         out.attrs = {"long_name": f"{label} total precipitation", "units": "mm",
-                     "source": "CHIRPS v2.0 daily, summed with skipna=False"}
+                     "source": f"{source} daily, summed with skipna=False"}
     qc = pd.DataFrame(qc_rows)
     qc["land_cells"] = int(land_mask.sum())
     return qc, dekads, months

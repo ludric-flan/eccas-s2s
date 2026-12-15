@@ -35,6 +35,7 @@ from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
 from eccas_s2s.io.netcdf import save as save_cf
 from eccas_s2s.obs.climatology import obs_period_totals
+from eccas_s2s.obs import chirps
 from eccas_s2s.operations import obs_chirps, obs_era5
 from eccas_s2s.operations.skill_raw import AGGREGATION, OBS_VARIABLE
 from eccas_s2s.products.masks import DAYS_IN_YEAR, seasonal_share
@@ -42,7 +43,14 @@ from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
 from eccas_s2s.viz.ceeac_maps import map_product, product_style
 
-SOURCE_LABEL = {"precip": "CHIRPS v2.0", "t2m": "ERA5", "tmax": "ERA5", "tmin": "ERA5"}
+SOURCE_LABEL = {"t2m": "ERA5", "tmax": "ERA5", "tmin": "ERA5"}
+
+
+def source_label(cfg, variable: str) -> str:
+    """Observed reference of a variable: the CHIRPS version of the cycle, or ERA5."""
+    if variable == "precip":
+        return chirps.source_label(chirps.chirps_version(cfg))
+    return SOURCE_LABEL.get(variable, "")
 
 
 def share_dir(cfg):
@@ -114,7 +122,7 @@ def run(config: str, variables=("precip",), scales=None, resolution: str = "0p25
                                 "period": period.key,
                                 "label": period.label(cfg.init_date.year),
                                 "label_fr": period.label_fr(cfg.init_date.year, with_dates=True),
-                                "normal": f"{y0}-{y1}", "source": SOURCE_LABEL.get(variable, ""),
+                                "normal": f"{y0}-{y1}", "source": source_label(cfg, variable),
                                 "period_days": period.n_days(cfg.init_date.year),
                                 "prorata_share_percent": round(prorata, 2),
                                 "grid": f"observation {resolution}"}
@@ -124,7 +132,7 @@ def run(config: str, variables=("precip",), scales=None, resolution: str = "0p25
                     ctx.record_output(path, role="seasonal_share", variable=variable,
                                       scale=scale, period=period.key)
                     if figures:
-                        title = (f"{SOURCE_LABEL.get(variable, '')} {y0}-{y1} - Rainfall - "
+                        title = (f"{source_label(cfg, variable)} {y0}-{y1} - Rainfall - "
                                  f"Share of annual total(%)\nClimatological seasonality - "
                                  f"{period.label(cfg.init_date.year)}")
                         drawn = map_product(

@@ -1,8 +1,10 @@
 """
 Observed precipitation reference: CHIRPS archive and normals (workflow step E1).
 
-Builds, once, the derived archives shared by all cycles, in
-``<data_root>/derived/obs/chirps/``:
+Builds, once, the derived archives shared by all cycles of a CHIRPS version, in
+``<data_root>/derived/obs/chirps/`` (v2.0) or ``<data_root>/derived/obs/chirps_v3.0/``
+(v3.0): the version is ``observations.precip.version`` of the cycle (D59), and
+the daily files must be of that version.
 
 * ``chirps_<res>_dekads_<Y0>_<Y1>.nc`` / ``chirps_<res>_months_<Y0>_<Y1>.nc`` —
   dekadal and monthly totals at 0.05°;
@@ -32,7 +34,8 @@ from pathlib import Path
 import pandas as pd
 import xarray as xr
 
-from eccas_s2s.obs.chirps import expand_paths, open_chirps_daily, process_daily, write_totals
+from eccas_s2s.obs.chirps import (chirps_version, derived_dir, expand_paths, open_chirps_daily,
+                                   process_daily, raw_dir, source_label, write_totals)
 from eccas_s2s.obs.climatology import normals
 from eccas_s2s.obs.regrid import block_average, snap_coords
 from eccas_s2s.io.netcdf import open_cf, save as save_cf
@@ -50,9 +53,26 @@ def _source_signature(files) -> str:
 
 
 def source_files(cfg) -> list[Path]:
-    """Daily CHIRPS files of the configuration (``daily_paths``: files or glob patterns)."""
+    """
+    Daily CHIRPS files of the configuration (``daily_paths``: files or glob patterns).
+
+    Without ``daily_paths``, the yearly files of the version in its own folder.
+    Every file must be of the version of the cycle: a v2.0 file in a v3.0 cycle
+    (or the reverse) is an error, never a silent mix.
+    """
     obs = cfg.raw["observations"]["precip"]
-    return expand_paths(obs.get("daily_paths") or obs["daily_path"])
+    version = chirps_version(cfg)
+    paths = obs.get("daily_paths") or obs.get("daily_path")
+    if not paths:
+        res = "p25" if base_resolution(cfg) == "0p25" else "p05"
+        paths = str(raw_dir(cfg.data_root, version, res) / f"chirps-v{version}.*.days_{res}_ECCAS.nc")
+    files = expand_paths(paths)
+    other = [f.name for f in files if not f.name.startswith(f"chirps-v{version}.")]
+    if other:
+        raise ValueError(f"le cycle demande CHIRPS v{version} (observations.precip.version) mais "
+                         f"{len(other)} fichier(s) n'en sont pas, ex. {other[0]} : corriger "
+                         "observations.precip.daily_paths")
+    return files
 
 
 #: CHIRPS resolutions the chain knows, from the daily product to the model grid.
@@ -76,7 +96,7 @@ def resolutions(cfg) -> list[str]:
 
 
 def derived_paths(cfg) -> dict[str, Path]:
-    d = cfg.data_root / "derived" / "obs" / "chirps"
+    d = derived_dir(cfg.data_root, chirps_version(cfg))
     y0, y1 = cfg.raw["observations"]["precip"].get("years", [1981, 2026])
     n0, n1 = cfg.reference_period("obs_normal")
     paths = {"dir": d, "qc": d / "chirps_qc_monthly.csv"}
@@ -121,8 +141,11 @@ def run(config: str, rebuild: bool = False) -> RunContext:
         ctx.record_parameter("normal_period", [n0, n1])
         ctx.record_parameter("percentiles", thr["percentiles"])
         ctx.record_parameter("percentile_method", thr["percentile_method"])
+        label = source_label(chirps_version(cfg))
+        ctx.record_parameter("chirps_version", chirps_version(cfg))
         common = {"source_signature": signature,
                   "source_files": ";".join(str(f.resolve()) for f in sources),
+                  "observation_source": label,
                   **ctx.netcdf_attrs()}
 
         # 1) QC + calendar totals at the base resolution (one streaming pass)
@@ -131,11 +154,12 @@ def run(config: str, rebuild: bool = False) -> RunContext:
         if rebuild or not (_is_current(paths[f"dekads_{base}"], signature)
                            and _is_current(paths[f"months_{base}"], signature)
                            and paths["qc"].exists()):
-            ctx.log.info("lecture de %d fichier(s) CHIRPS %s mois par mois (QC + cumuls)",
-                         len(sources), base)
+            ctx.log.info("lecture de %d fichier(s) %s %s mois par mois (QC + cumuls)",
+                         len(sources), label, base)
             da = open_chirps_daily(sources)
             qc, dekads, months = process_daily(
-                da, progress=lambda y, m: ctx.log.info("  %d-%02d", y, m) if m == 1 else None)
+                da, progress=lambda y, m: ctx.log.info("  %d-%02d", y, m) if m == 1 else None,
+                source=label)
             paths["dir"].mkdir(parents=True, exist_ok=True)
             qc.to_csv(paths["qc"], index=False)
             write_totals(dekads, paths[f"dekads_{base}"], common)
