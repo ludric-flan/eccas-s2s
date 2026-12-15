@@ -130,3 +130,21 @@ def test_totals_name_their_version():
     _, dekads, months = chirps.process_daily(da, source="CHIRPS v3.0")
     assert months.attrs["source"].startswith("CHIRPS v3.0 daily")
     assert float(months.isel(time=0).squeeze()) == 31
+
+
+def test_a_file_of_several_years_is_left_out(tmp_path):
+    """The hand-made chirps-v2.0.1981_2026 file repeated every day of the yearly files (15/12/2026)."""
+    lat, lon = np.array([0.125]), np.array([10.125])
+    folder = tmp_path / "raw"
+    for year in (1991, 1992):
+        _daily_file(folder / f"chirps-v2.0.{year}.days_p25_ECCAS.nc", year, lat, lon)
+    _daily_file(folder / "chirps-v2.0.1991_1992.days_p25_ECCAS.nc", 1991, lat, lon)
+    cfg = _cycle(tmp_path / "a", "2.0", [str(folder / "chirps-v2.0.*.days_p25_ECCAS.nc")])
+    skipped = []
+    files = obs_chirps.source_files(cfg, skipped)
+    assert [f.name for f in files] == ["chirps-v2.0.1991.days_p25_ECCAS.nc",
+                                       "chirps-v2.0.1992.days_p25_ECCAS.nc"]
+    assert skipped == ["chirps-v2.0.1991_1992.days_p25_ECCAS.nc"]
+    # a single multi-year file given on purpose is still read
+    cfg = _cycle(tmp_path / "b", "2.0", [str(folder / "chirps-v2.0.1991_1992.days_p25_ECCAS.nc")])
+    assert [f.name for f in obs_chirps.source_files(cfg)] == ["chirps-v2.0.1991_1992.days_p25_ECCAS.nc"]

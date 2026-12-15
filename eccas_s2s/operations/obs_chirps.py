@@ -29,6 +29,7 @@ Example::
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -52,13 +53,18 @@ def _source_signature(files) -> str:
     return ";".join(parts)
 
 
-def source_files(cfg) -> list[Path]:
+def source_files(cfg, skipped: list | None = None) -> list[Path]:
     """
     Daily CHIRPS files of the configuration (``daily_paths``: files or glob patterns).
 
     Without ``daily_paths``, the yearly files of the version in its own folder.
     Every file must be of the version of the cycle: a v2.0 file in a v3.0 cycle
     (or the reverse) is an error, never a silent mix.
+
+    Only the **yearly** files are read (``chirps-vX.Y.<YYYY>.days_...``): a file
+    holding several years caught by the same pattern (``chirps-v2.0.1981_2026...``,
+    made by hand for another tool) would repeat their days. It is left out and
+    its name added to ``skipped``.
     """
     obs = cfg.raw["observations"]["precip"]
     version = chirps_version(cfg)
@@ -72,6 +78,12 @@ def source_files(cfg) -> list[Path]:
         raise ValueError(f"le cycle demande CHIRPS v{version} (observations.precip.version) mais "
                          f"{len(other)} fichier(s) n'en sont pas, ex. {other[0]} : corriger "
                          "observations.precip.daily_paths")
+    yearly = re.compile(rf"^chirps-v{re.escape(version)}\.\d{{4}}\.days_")
+    several = [f for f in files if not yearly.match(f.name)]
+    if several and len(several) < len(files):
+        if skipped is not None:
+            skipped.extend(f.name for f in several)
+        files = [f for f in files if yearly.match(f.name)]
     return files
 
 
@@ -129,7 +141,8 @@ def load_normals(cfg, resolution: str | None = None) -> xr.Dataset:
 
 def run(config: str, rebuild: bool = False) -> RunContext:
     cfg = load_cycle(config)
-    sources = source_files(cfg)
+    skipped: list[str] = []
+    sources = source_files(cfg, skipped)
     paths = derived_paths(cfg)
     signature = _source_signature(sources)
     thr = cfg.thresholds
@@ -141,6 +154,9 @@ def run(config: str, rebuild: bool = False) -> RunContext:
         ctx.record_parameter("normal_period", [n0, n1])
         ctx.record_parameter("percentiles", thr["percentiles"])
         ctx.record_parameter("percentile_method", thr["percentile_method"])
+        for name in skipped:
+            ctx.warn(f"{name} écarté : plusieurs années dans un fichier, doublon des fichiers "
+                     "annuels pris par le même motif")
         label = source_label(chirps_version(cfg))
         ctx.record_parameter("chirps_version", chirps_version(cfg))
         common = {"source_signature": signature,
