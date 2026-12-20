@@ -148,3 +148,15 @@ def test_a_file_of_several_years_is_left_out(tmp_path):
     # a single multi-year file given on purpose is still read
     cfg = _cycle(tmp_path / "b", "2.0", [str(folder / "chirps-v2.0.1991_1992.days_p25_ECCAS.nc")])
     assert [f.name for f in obs_chirps.source_files(cfg)] == ["chirps-v2.0.1991_1992.days_p25_ECCAS.nc"]
+
+
+def test_nmme_grid_cache_follows_the_version(tmp_path):
+    """The observation cache on the NMME grid is kept apart per version too."""
+    from eccas_s2s.operations.skill_raw import _cached_integer_grid_archive
+    for version, folder in (("2.0", "chirps"), ("3.0", "chirps_v3.0")):
+        cfg = _cycle(tmp_path / version, version)
+        cache = cfg.data_root / "derived" / "obs" / folder / "chirps_1p0int_months_precip.nc"
+        cache.parent.mkdir(parents=True)
+        xr.Dataset({"precip": ("x", [1.0])}, attrs={"version": version}).to_netcdf(cache)
+        with _cached_integer_grid_archive(cfg, "precip") as ds:
+            assert ds.attrs["version"] == version

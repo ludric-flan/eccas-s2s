@@ -53,6 +53,7 @@ from eccas_s2s.core.geo import fraction_above, mask_like
 from eccas_s2s.io.netcdf import open_cf, save as save_cf
 from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
+from eccas_s2s.obs import chirps
 from eccas_s2s.obs.climatology import AGGREGATION, OBS_VARIABLE, obs_period_totals
 from eccas_s2s.obs.regrid import conservative_to_degree, match_model_grid
 from eccas_s2s.operations import c3s_totals, nmme_totals, obs_chirps, obs_era5
@@ -131,7 +132,10 @@ def _cached_integer_grid_archive(cfg, variable: str, ctx=None) -> xr.Dataset:
     """
     src = "chirps" if variable == "precip" else "era5"
     name = OBS_VARIABLE[variable]
-    path = cfg.data_root / "derived" / "obs" / src / f"{src}_1p0int_months_{name}.nc"
+    # each CHIRPS version keeps its own derived folder (D59), and so its own cache
+    folder = (chirps.derived_dir(cfg.data_root, chirps.chirps_version(cfg))
+              if variable == "precip" else cfg.data_root / "derived" / "obs" / src)
+    path = folder / f"{src}_1p0int_months_{name}.nc"
     if path.exists():
         return xr.open_dataset(path)
     if ctx:

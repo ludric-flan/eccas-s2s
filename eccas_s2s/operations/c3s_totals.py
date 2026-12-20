@@ -39,6 +39,11 @@ in m/s over the target month, which :func:`~eccas_s2s.io.c3s_read.load_c3s_month
 turns into millimetres with the **true length of that month**, so a monthly total
 is the same physical quantity as the sum of the daily totals.
 
+A daily file is read **one initialisation at a time** (20/12/2026): de-accumulating
+the 24 years of an ECMWF hindcast at once took more than 7 GB and the system
+killed the process; per initialisation the peak is about 2 GB, for identical
+totals.
+
 Members are those present in the raw file (decision D19: UKMO/BoM kept as
 downloaded). Every period of every year must be complete: missing values are
 reported in the manifest.
@@ -61,7 +66,7 @@ from eccas_s2s.core.daily import aggregate_periods
 from eccas_s2s.core.monthly import aggregate_monthly
 from eccas_s2s.core.periods import (add_period_arguments, announce_subset,
                                     selected_periods)
-from eccas_s2s.io.c3s_read import load_c3s_monthly, load_c3s_precip_daily
+from eccas_s2s.io.c3s_read import iter_c3s_precip_daily, load_c3s_monthly
 from eccas_s2s.io.netcdf import open_cf, save as save_cf
 from eccas_s2s.provenance import RunContext
 from eccas_s2s.settings import load_cycle
@@ -103,6 +108,27 @@ def streams_for(model, scales) -> dict[str, list[str]]:
         if stream:
             out.setdefault(stream, []).append(scale)
     return out
+
+
+def daily_period_totals(src: Path, periods) -> tuple[xr.DataArray, int]:
+    """
+    Period totals of a daily GRIB file, built one initialisation at a time so
+    that a 24-year hindcast never sits whole in memory. Returns the totals and
+    the number of negative daily increments set to zero.
+    """
+    parts, n_negative = [], 0
+    for daily in iter_c3s_precip_daily(src):
+        n_negative += int(daily.attrs.get("n_negative_clipped", 0))
+        parts.append(aggregate_periods(daily, periods, how="sum"))
+        del daily
+    tot = parts[0] if len(parts) == 1 else xr.concat(parts, dim="year")
+    return tot, n_negative
+
+
+def previous_period_keys(path: Path) -> list[str]:
+    """Period keys of a totals file already on disk (CF layout: keys in the attributes)."""
+    with open_cf(path) as prev:
+        return [str(k) for k in prev["period"].values]
 
 
 def raw_file(cfg, centre: str, kind: str, var_key: str = "PRCP", stream: str = "daily") -> Path:
@@ -155,10 +181,10 @@ def run(config: str, models=None, streams=None, selection=None) -> RunContext:
                     ctx.log.info("%s %s (%s) : lecture et cumuls sur %d périodes (%s)",
                                  centre, kind, stream, len(periods), ", ".join(scales))
                     if stream == "daily":
-                        raw = load_c3s_precip_daily(src).load()
-                        tot = aggregate_periods(raw, periods, how="sum")
+                        tot, n_negative = daily_period_totals(src, periods)
                     else:
                         raw = load_c3s_monthly(src, "tprate", init_month=cfg.init_date.month).load()
+                        n_negative = int(raw.attrs.get("n_negative_clipped", 0))
                         available = set(int(o) for o in raw["month_offset"].values)
                         short = [p for p in periods
                                  if not set(range(p.month_offset,
@@ -170,6 +196,7 @@ def run(config: str, models=None, streams=None, selection=None) -> RunContext:
                             periods = [p for p in periods if p not in short]
                             labels = [p.label(cfg.init_date.year) for p in periods]
                         tot = aggregate_monthly(raw, periods, how="sum")
+                        del raw
                     tot = tot.astype("float32").transpose("year", "number", "period",
                                                           "latitude", "longitude")
                     tot = tot.assign_coords(label=("period", labels),
@@ -178,7 +205,7 @@ def run(config: str, models=None, streams=None, selection=None) -> RunContext:
                     tot.attrs.update({"units": "mm", "long_name": "period total precipitation",
                                       "centre": centre, "system": m.system, "model_label": m.label,
                                       "kind": kind, "horizon_days": m.max_lead_days, "stream": stream,
-                                      "n_negative_clipped": int(raw.attrs.get("n_negative_clipped", 0))})
+                                      "n_negative_clipped": n_negative})
                     # netCDF has no boolean attribute type (load_c3s_monthly flags
                     # the lagged ensembles with one), so booleans are stored as 0/1
                     tot.attrs = {k: int(v) if isinstance(v, bool) else v
@@ -196,9 +223,13 @@ def run(config: str, models=None, streams=None, selection=None) -> RunContext:
                     # that would drop periods a previous run had computed
                     existing = totals_path(cfg, centre, kind, stream=stream)
                     if existing.exists():
-                        with xr.open_dataset(existing) as prev:
-                            lost = sorted(set(str(k) for k in prev["period"].values)
+                        try:
+                            lost = sorted(set(previous_period_keys(existing))
                                           - {p.key for p in periods})
+                        except (OSError, ValueError, KeyError) as exc:
+                            ctx.warn(f"{centre} {kind} ({stream}) : fichier existant illisible "
+                                     f"({exc}) — il est remplacé")
+                            lost = []
                         if lost:
                             ctx.warn(f"{centre} {kind} ({stream}) : le fichier existant "
                                      f"contenait {len(lost)} période(s) de plus "
@@ -214,7 +245,7 @@ def run(config: str, models=None, streams=None, selection=None) -> RunContext:
                                     "scales": "+".join(scales),
                                     "last_period": labels[-1] if labels else "",
                                     "missing_year_period": len(bad)})
-                    del raw, tot, ds
+                    del tot, ds
                     gc.collect()
 
         table = pd.DataFrame(summary)

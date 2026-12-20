@@ -56,6 +56,32 @@ def load_c3s_precip_daily(path: str | Path) -> xr.DataArray:
     return daily.transpose(*LAYOUT)
 
 
+def iter_c3s_precip_daily(path: str | Path):
+    """
+    Same fields as :func:`load_c3s_precip_daily`, read **one initialisation at a
+    time**: yields loaded arrays of dims ``(year, number, lead_day, lat, lon)``
+    with a single year each.
+
+    A daily hindcast holds 24 initialisations. Loading them together and
+    de-accumulating takes several copies of the whole file in memory (about 7 GB
+    for ECMWF's 25 members × 215 days, enough for the system to kill the
+    process on a 32 GB machine already busy). cfgrib reads lazily, so selecting
+    one initialisation reads only its own GRIB messages; the de-accumulation
+    works along the lead time only, so the result is identical.
+    """
+    ds = open_c3s_grib(path)
+    if "tp" not in ds:
+        raise KeyError(f"Variable « tp » absente de {path} (variables : {list(ds.data_vars)}).")
+    tp = ds["tp"]
+    source = str(Path(path).resolve())
+    slices = ([tp.isel(time=[i]) for i in range(tp.sizes["time"])]
+              if "time" in tp.dims else [tp])
+    for one in slices:
+        daily = to_year_dim(daily_precip_from_accumulated(one.load()))
+        daily.attrs["source_file"] = source
+        yield daily.transpose(*LAYOUT)
+
+
 def _nominal_init(start: pd.Timestamp) -> pd.Timestamp:
     """Nominal (1st-of-month) initialisation of a start date: lagged starts belong to the next month."""
     start = pd.Timestamp(start).normalize()
